@@ -6,3 +6,4 @@ archsim_output/
 .env
 .env.local
 .env.*.local
+.agents/
