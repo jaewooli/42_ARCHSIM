@@ -8,7 +8,6 @@ from datetime import datetime
 from typing import Any
 
 from archsim.models import (
-    ActorCategory,
     ArchitectureSpec,
     InfraComponent,
     LogSourceType,
@@ -49,18 +48,42 @@ BENIGN_HTTP_PATHS = (
     ("GET", "/healthz", 200),
 )
 
-BENIGN_DB_QUERIES = (
+BENIGN_PUBLIC_HTTP_PATHS = (
+    ("GET", "/", 200),
+    ("GET", "/api/v1/products", 200),
+    ("GET", "/robots.txt", 200),
+    ("GET", "/static/app.bundle.js", 304),
+    ("GET", "/healthz", 200),
+)
+
+BENIGN_PARTNER_HTTP_PATHS = (
+    ("POST", "/api/v1/partner/sync", 200),
+    ("POST", "/api/v1/webhooks/events", 202),
+    ("GET", "/api/v1/partner/status", 200),
+)
+
+BENIGN_DB_QUERIES_READ = (
     ("SELECT", "orders", "SELECT id, status, total FROM orders WHERE customer_id = $1 LIMIT 20"),
-    ("INSERT", "audit_trail", "INSERT INTO audit_trail (actor, action, ts) VALUES ($1, $2, NOW())"),
-    ("UPDATE", "sessions", "UPDATE sessions SET last_seen = NOW() WHERE session_id = $1"),
     ("SELECT", "products", "SELECT sku, name, price FROM products WHERE active = true LIMIT 50"),
 )
 
-BENIGN_K8S_OPS = (
+BENIGN_DB_QUERIES_WRITE = (
+    ("INSERT", "audit_trail", "INSERT INTO audit_trail (actor, action, ts) VALUES ($1, $2, NOW())"),
+    ("UPDATE", "sessions", "UPDATE sessions SET last_seen = NOW() WHERE session_id = $1"),
+)
+
+BENIGN_DB_QUERIES_ADMIN = (
+    ("ANALYZE", "orders", "ANALYZE VERBOSE orders;"),
+)
+
+BENIGN_K8S_READ_OPS = (
     ("get", "pods", "production"),
     ("list", "deployments", "production"),
     ("watch", "endpoints", "payments"),
     ("get", "configmaps", "production"),
+)
+
+BENIGN_K8S_WRITE_OPS = (
     ("patch", "deployments", "staging"),
 )
 
@@ -71,6 +94,62 @@ BENIGN_CLOUD_OPS = (
     ("kms:Decrypt", "arn:aws:kms:ap-northeast-2:123456789012:key/a1b2c3d4"),
     ("ecr:GetAuthorizationToken", "arn:aws:ecr:ap-northeast-2:123456789012:repository/backend"),
 )
+
+ACTION_TO_LOG_SOURCES: dict[str, tuple[LogSourceType, ...]] = {
+    "sso_login": (LogSourceType.IDP_AUTH,),
+    "login": (LogSourceType.IDP_AUTH,),
+    "vpn_connect": (LogSourceType.VPN_AUTH,),
+    "email_receive": (LogSourceType.EMAIL_SECURITY,),
+    "edr_office_process": (LogSourceType.EDR_PROCESS, LogSourceType.EDR_FILE),
+    "edr_dev_cli": (LogSourceType.EDR_PROCESS, LogSourceType.EDR_FILE),
+    "edr_browser_dns": (LogSourceType.EDR_DNS, LogSourceType.EDR_NETWORK),
+    "edr_heartbeat": (LogSourceType.EDR_PROCESS,),
+    "git_push": (LogSourceType.CICD_AUDIT, LogSourceType.IDP_AUTH),
+    "pipeline_run": (LogSourceType.CICD_AUDIT,),
+    "image_push": (LogSourceType.CICD_AUDIT, LogSourceType.CLOUD_AUDIT),
+    "k8s_get_pods": (LogSourceType.K8S_AUDIT,),
+    "k8s_admin": (LogSourceType.K8S_AUDIT,),
+    "k8s_deploy": (LogSourceType.K8S_AUDIT,),
+    "k8s_api_watch": (LogSourceType.K8S_AUDIT,),
+    "ssh_bastion": (LogSourceType.SSH_AUTH,),
+    "ssh_sudo": (LogSourceType.SSH_AUTH,),
+    "db_query": (LogSourceType.DB_AUDIT,),
+    "db_maintenance": (LogSourceType.DB_AUDIT,),
+    "storage_rw": (LogSourceType.STORAGE_ACCESS,),
+    "s3_exchange": (LogSourceType.STORAGE_ACCESS,),
+    "iam_assume_role": (LogSourceType.IAM_AUDIT, LogSourceType.CLOUD_AUDIT),
+    "cloud_config": (LogSourceType.CLOUD_AUDIT, LogSourceType.IAM_AUDIT),
+    "cspm_describe": (LogSourceType.CLOUD_AUDIT,),
+    "secret_read": (LogSourceType.CLOUD_AUDIT, LogSourceType.IAM_AUDIT),
+    "audit_poll": (LogSourceType.CLOUD_AUDIT,),
+    "web_browse": (LogSourceType.HTTP_ACCESS, LogSourceType.WAF),
+    "api_call": (LogSourceType.HTTP_ACCESS,),
+    "checkout": (LogSourceType.HTTP_ACCESS,),
+    "http_get": (LogSourceType.HTTP_ACCESS, LogSourceType.WAF),
+    "robots_fetch": (LogSourceType.HTTP_ACCESS,),
+    "partner_api_sync": (LogSourceType.HTTP_ACCESS,),
+    "webhook_deliver": (LogSourceType.HTTP_ACCESS,),
+    "dns_lookup": (LogSourceType.DNS_QUERY, LogSourceType.EDR_DNS),
+    "vuln_probe": (LogSourceType.HTTP_ACCESS, LogSourceType.FIREWALL),
+    "internal_rpc": (LogSourceType.HTTP_ACCESS,),
+}
+
+
+def select_weighted_log_source(
+    rng: random.Random,
+    actor: MockActor,
+    sources: list[LogSourceType],
+) -> LogSourceType:
+    """Select a log source biased toward the actor's typical_actions profile."""
+    if len(sources) == 1:
+        return sources[0]
+    preferred: set[LogSourceType] = set()
+    for act in actor.behavior.typical_actions:
+        preferred.update(ACTION_TO_LOG_SOURCES.get(act, ()))
+    if not preferred:
+        return rng.choice(sources)
+    weights = [3.0 if s in preferred else 1.0 for s in sources]
+    return rng.choices(sources, weights=weights, k=1)[0]
 
 
 def generate_baseline_event(
@@ -106,7 +185,7 @@ def generate_baseline_event(
     details: dict[str, Any] = {}
 
     if source == LogSourceType.EDR_PROCESS:
-        if actor.category in (ActorCategory.INTERNAL_DEVELOPER, ActorCategory.PRIVILEGED_ADMIN):
+        if actor.behavior.privilege_level in ("elevated", "admin"):
             parent, proc, cmd = rng.choice(BENIGN_DEV_PROCS)
         else:
             parent, proc, cmd = rng.choice(BENIGN_OFFICE_PROCS)
@@ -190,7 +269,14 @@ def generate_baseline_event(
 
     elif source == LogSourceType.SSH_AUTH:
         event_type = "ssh_session"
-        action = rng.choice(("ssh_login_publickey", "sudo_command"))
+        priv = actor.behavior.privilege_level
+        typical = set(actor.behavior.typical_actions)
+        if priv == "admin":
+            action = rng.choice(("ssh_login_publickey", "sudo_command"))
+        elif priv == "elevated" and "ssh_sudo" in typical:
+            action = rng.choice(("ssh_login_publickey", "sudo_command"))
+        else:
+            action = "ssh_login_publickey"
         details = {
             "auth_method": "publickey",
             "target_host": dst_comp,
@@ -199,7 +285,18 @@ def generate_baseline_event(
         }
 
     elif source in (LogSourceType.HTTP_ACCESS, LogSourceType.WAF):
-        method, path, status = rng.choice(BENIGN_HTTP_PATHS)
+        typical = set(actor.behavior.typical_actions)
+        if actor.behavior.privilege_level == "anonymous":
+            if "robots_fetch" in typical and rng.random() < 0.35:
+                method, path, status = ("GET", "/robots.txt", 200)
+            else:
+                method, path, status = rng.choice(BENIGN_PUBLIC_HTTP_PATHS)
+        elif "partner_api_sync" in typical or "webhook_deliver" in typical:
+            method, path, status = rng.choice(BENIGN_PARTNER_HTTP_PATHS)
+        elif "checkout" in typical and rng.random() < 0.30:
+            method, path, status = ("POST", "/api/v1/orders", 201)
+        else:
+            method, path, status = rng.choice(BENIGN_HTTP_PATHS)
         event_type = "waf_inspection" if source == LogSourceType.WAF else "http_request"
         action = "allow" if source == LogSourceType.WAF else method.lower()
         details = {
@@ -224,7 +321,12 @@ def generate_baseline_event(
         }
 
     elif source == LogSourceType.K8S_AUDIT:
-        verb, resource, ns = rng.choice(BENIGN_K8S_OPS)
+        typical = set(actor.behavior.typical_actions)
+        can_write = actor.behavior.privilege_level in ("admin", "elevated") or bool(
+            typical & {"k8s_admin", "k8s_deploy"}
+        )
+        k8s_pool = BENIGN_K8S_READ_OPS + BENIGN_K8S_WRITE_OPS if can_write else BENIGN_K8S_READ_OPS
+        verb, resource, ns = rng.choice(k8s_pool)
         event_type = "k8s_api_audit"
         action = f"{verb}:{resource}"
         details = {
@@ -236,18 +338,34 @@ def generate_baseline_event(
         }
 
     elif source in (LogSourceType.CLOUD_AUDIT, LogSourceType.IAM_AUDIT):
-        api_call, resource_arn = rng.choice(BENIGN_CLOUD_OPS)
+        typical = set(actor.behavior.typical_actions)
+        if "cspm_describe" in typical and rng.random() < 0.5:
+            api_call, resource_arn = ("ec2:DescribeInstances", "arn:aws:ec2:ap-northeast-2:123456789012:instance/*")
+        elif "iam_assume_role" in typical and rng.random() < 0.5:
+            api_call, resource_arn = ("sts:AssumeRole", "arn:aws:iam::123456789012:role/AdminRole")
+        elif "secret_read" in typical and rng.random() < 0.5:
+            api_call, resource_arn = ("secretsmanager:GetSecretValue", "arn:aws:secretsmanager:ap-northeast-2:123456789012:secret:ci/deploy")
+        else:
+            api_call, resource_arn = rng.choice(BENIGN_CLOUD_OPS)
         event_type = "cloud_api_audit"
         action = api_call
         details = {
             "api_operation": api_call,
             "resource_arn": resource_arn,
             "region": "ap-northeast-2",
-            "mfa_authenticated": actor.category == ActorCategory.PRIVILEGED_ADMIN,
+            "mfa_authenticated": actor.behavior.privilege_level == "admin",
         }
 
     elif source == LogSourceType.DB_AUDIT:
-        op, table, sql = rng.choice(BENIGN_DB_QUERIES)
+        typical = set(actor.behavior.typical_actions)
+        priv = actor.behavior.privilege_level
+        if priv == "admin" or "db_maintenance" in typical:
+            db_pool = BENIGN_DB_QUERIES_READ + BENIGN_DB_QUERIES_WRITE + BENIGN_DB_QUERIES_ADMIN
+        elif priv == "system":
+            db_pool = BENIGN_DB_QUERIES_READ + BENIGN_DB_QUERIES_WRITE
+        else:
+            db_pool = BENIGN_DB_QUERIES_READ
+        op, table, sql = rng.choice(db_pool)
         event_type = "database_query"
         action = op.lower()
         details = {
@@ -269,8 +387,12 @@ def generate_baseline_event(
         }
 
     elif source == LogSourceType.CICD_AUDIT:
+        typical = set(actor.behavior.typical_actions)
         event_type = "cicd_pipeline_event"
-        action = rng.choice(("workflow_run", "artifact_upload", "container_image_push"))
+        if "image_push" in typical and rng.random() < 0.4:
+            action = "container_image_push"
+        else:
+            action = rng.choice(("workflow_run", "artifact_upload", "container_image_push"))
         details = {
             "repository": "corp/core-platform",
             "branch": rng.choice(("main", "release/v2.4")),
@@ -291,7 +413,11 @@ def generate_baseline_event(
             "attachment": None,
         }
 
-    enriched_details = {**details, **topo.component_context_details(target_comp)}
+    enriched_details = {
+        **details,
+        **topo.component_context_details(target_comp),
+        "privilege_level": actor.behavior.privilege_level,
+    }
 
     return SecurityEvent(
         event_id=event_id,

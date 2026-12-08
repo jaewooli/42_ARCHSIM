@@ -17,7 +17,7 @@ from archsim.models import (
     SimulationSummary,
 )
 from archsim.predictor import predict_actors
-from archsim.simulator.baseline import generate_baseline_event
+from archsim.simulator.baseline import generate_baseline_event, select_weighted_log_source
 from archsim.simulator.context import TopologyContext
 from archsim.simulator.threats import generate_threat_chain
 
@@ -146,7 +146,7 @@ def simulate_telemetry(
                     actor.behavior.active_hours_utc,
                     burst_anchor_offset=burst_anchor,
                 )
-                src = rng.choice(sources)
+                src = select_weighted_log_source(rng, actor, sources)
                 ev = generate_baseline_event(rng, spec, actor, src, ts, seq, ctx=ctx)
                 events.append(ev)
 
