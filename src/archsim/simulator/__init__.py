@@ -19,6 +19,7 @@ from archsim.models import (
 from archsim.predictor import predict_actors
 from archsim.simulator.baseline import generate_baseline_event, select_weighted_log_source
 from archsim.simulator.context import TopologyContext
+from archsim.simulator.sessions import generate_baseline_session
 from archsim.simulator.threats import generate_threat_chain
 
 
@@ -138,7 +139,31 @@ def simulate_telemetry(
             if actor.behavior.activity_level == "burst":
                 anchor_dt = _sample_timestamp(rng, start_dt, window_sec, actor.behavior.active_hours_utc)
                 burst_anchor = int((anchor_dt - start_dt).total_seconds())
-            for seq in range(num_events):
+
+            remaining_events = num_events
+            if num_events >= 2:
+                sess_budget = max(2, num_events - 1) if num_events >= 3 else num_events
+                sess_start = _sample_timestamp(
+                    rng,
+                    start_dt,
+                    max(1, window_sec - 120),
+                    actor.behavior.active_hours_utc,
+                    burst_anchor_offset=burst_anchor,
+                )
+                sess_events = generate_baseline_session(
+                    rng,
+                    spec,
+                    actor,
+                    sess_start,
+                    end_dt,
+                    ctx=ctx,
+                    max_steps=sess_budget,
+                    session_idx=1,
+                )
+                events.extend(sess_events)
+                remaining_events = max(0, num_events - len(sess_events))
+
+            for seq in range(remaining_events):
                 ts = _sample_timestamp(
                     rng,
                     start_dt,
