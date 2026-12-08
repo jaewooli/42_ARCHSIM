@@ -76,6 +76,7 @@ def to_ocsf_record(event: SecurityEvent, strip_labels: bool = False) -> dict[str
         },
         "dst_endpoint": {
             "ip": event.dst_ip,
+            "hostname": event.details.get("dst_fqdn"),
             "svc_name": event.dst_component,
         },
         "unmapped": event.details,

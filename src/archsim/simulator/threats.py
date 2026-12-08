@@ -14,17 +14,11 @@ from archsim.models import (
     SecurityEvent,
     Severity,
 )
-
-
-def _find_vendor_comp(spec: ArchitectureSpec, preferred: LogSourceType, fallback_vendor: str, fallback_comp: str) -> tuple[str, str]:
-    for comp in spec.components:
-        if preferred in comp.log_sources:
-            return comp.vendor, comp.id
-    return fallback_vendor, fallback_comp
+from archsim.simulator.context import TopologyContext
 
 
 def _make_event(
-    spec: ArchitectureSpec,
+    topo: TopologyContext,
     actor: MockActor,
     source: LogSourceType,
     ts: datetime,
@@ -36,12 +30,17 @@ def _make_event(
     action: str,
     outcome: Any,
     severity: Severity,
-    dst_ip: str,
+    fallback_dst_ip: str,
     fallback_vendor: str,
     fallback_comp: str,
     details: dict[str, Any],
+    dst_ip_override: str | None = None,
 ) -> SecurityEvent:
-    vendor, dst_comp = _find_vendor_comp(spec, source, fallback_vendor, fallback_comp)
+    comp, vendor, dst_comp, resolved_ip = topo.resolve_threat_target(
+        source, fallback_vendor, fallback_comp, fallback_dst_ip
+    )
+    dst_ip = dst_ip_override if dst_ip_override is not None else resolved_ip
+    enriched_details = {**topo.component_context_details(comp), **details}
     eid = hashlib.sha256(f"{correlation_id}:{step}:{ts.isoformat()}".encode()).hexdigest()[:20]
     return SecurityEvent(
         event_id=eid,
@@ -60,7 +59,7 @@ def _make_event(
         dst_component=dst_comp,
         hostname=actor.endpoint.hostname if actor.endpoint else None,
         edr_agent_id=actor.endpoint.edr_agent_id if actor.endpoint else None,
-        details=details,
+        details=enriched_details,
         correlation_id=correlation_id,
         labels={
             "is_malicious": True,
@@ -77,7 +76,9 @@ def generate_threat_chain(
     spec: ArchitectureSpec,
     actor: MockActor,
     start_ts: datetime,
+    ctx: TopologyContext | None = None,
 ) -> list[SecurityEvent]:
+    topo = ctx or TopologyContext(spec)
     scenario = actor.assigned_scenario or "web_exploit_and_bruteforce"
     corr_id = f"atk-{actor.actor_id}-{rng.randint(1000, 9999)}"
     events: list[SecurityEvent] = []
@@ -87,7 +88,7 @@ def generate_threat_chain(
         for idx, path in enumerate(("/.env", "/wp-admin/install.php", "/actuator/heapdump"), start=1):
             events.append(
                 _make_event(
-                    spec, actor, LogSourceType.HTTP_ACCESS, start_ts + timedelta(seconds=idx * 7),
+                    topo, actor, LogSourceType.HTTP_ACCESS, start_ts + timedelta(seconds=idx * 7),
                     corr_id, idx, "Reconnaissance", "T1595",
                     "http_recon_scan", "get", "failure", Severity.LOW,
                     "10.10.1.10", "aws_alb", "public_alb",
@@ -98,7 +99,7 @@ def generate_threat_chain(
         for idx, target_user in enumerate(("admin@corp.example.com", "finance@corp.example.com", "j.kim@corp.example.com"), start=4):
             events.append(
                 _make_event(
-                    spec, actor, LogSourceType.IDP_AUTH, start_ts + timedelta(seconds=45 + idx * 4),
+                    topo, actor, LogSourceType.IDP_AUTH, start_ts + timedelta(seconds=45 + idx * 4),
                     corr_id, idx, "Credential Access", "T1110.004",
                     "credential_stuffing", "user_login", "failure", Severity.MEDIUM,
                     "10.10.2.20", "okta", "idp_sso",
@@ -108,7 +109,7 @@ def generate_threat_chain(
         # Step 3: SQLi & Path traversal exploit probe blocked by WAF
         events.append(
             _make_event(
-                spec, actor, LogSourceType.WAF, start_ts + timedelta(seconds=110),
+                topo, actor, LogSourceType.WAF, start_ts + timedelta(seconds=110),
                 corr_id, 7, "Initial Access", "T1190",
                 "waf_sqli_detection", "block", "blocked", Severity.HIGH,
                 "10.10.1.5", "aws_waf", "edge_waf",
@@ -128,7 +129,7 @@ def generate_threat_chain(
         # Step 1: Phishing email delivered
         events.append(
             _make_event(
-                spec, actor, LogSourceType.EMAIL_SECURITY, start_ts,
+                topo, actor, LogSourceType.EMAIL_SECURITY, start_ts,
                 corr_id, 1, "Initial Access", "T1566.001",
                 "phishing_email_delivered", "deliver_suspicious", "alert", Severity.MEDIUM,
                 "10.10.5.25", "proofpoint", "email_gateway",
@@ -144,7 +145,7 @@ def generate_threat_chain(
         # Step 2: Office spawns encoded PowerShell (EDR Process)
         events.append(
             _make_event(
-                spec, actor, LogSourceType.EDR_PROCESS, start_ts + timedelta(seconds=95),
+                topo, actor, LogSourceType.EDR_PROCESS, start_ts + timedelta(seconds=95),
                 corr_id, 2, "Execution", "T1059.001",
                 "suspicious_process_creation", "process_start", "alert", Severity.HIGH,
                 actor.source_ip, "crowdstrike_falcon", "corp_edr",
@@ -157,12 +158,13 @@ def generate_threat_chain(
                     "signed": True,
                     "edr_detection_name": "OfficeSpawningEncodedPowerShell",
                 },
+                dst_ip_override=actor.source_ip,
             )
         )
         # Step 3: Account / AD discovery
         events.append(
             _make_event(
-                spec, actor, LogSourceType.EDR_PROCESS, start_ts + timedelta(seconds=140),
+                topo, actor, LogSourceType.EDR_PROCESS, start_ts + timedelta(seconds=140),
                 corr_id, 3, "Discovery", "T1087",
                 "host_discovery_command", "process_start", "alert", Severity.MEDIUM,
                 actor.source_ip, "crowdstrike_falcon", "corp_edr",
@@ -173,12 +175,13 @@ def generate_threat_chain(
                     "pid": 8590,
                     "ppid": 8412,
                 },
+                dst_ip_override=actor.source_ip,
             )
         )
         # Step 4: LSASS memory dump attempt
         events.append(
             _make_event(
-                spec, actor, LogSourceType.EDR_PROCESS, start_ts + timedelta(seconds=210),
+                topo, actor, LogSourceType.EDR_PROCESS, start_ts + timedelta(seconds=210),
                 corr_id, 4, "Credential Access", "T1003.001",
                 "lsass_credential_dump", "process_access", "alert", Severity.CRITICAL,
                 actor.source_ip, "crowdstrike_falcon", "corp_edr",
@@ -189,12 +192,13 @@ def generate_threat_chain(
                     "target_process": "lsass.exe",
                     "edr_detection_name": "CredentialDumpViaComsvcsMiniDump",
                 },
+                dst_ip_override=actor.source_ip,
             )
         )
         # Step 5: C2 DNS lookup & outbound beacon
         events.append(
             _make_event(
-                spec, actor, LogSourceType.EDR_DNS, start_ts + timedelta(seconds=245),
+                topo, actor, LogSourceType.EDR_DNS, start_ts + timedelta(seconds=245),
                 corr_id, 5, "Command and Control", "T1071.001",
                 "suspicious_dns_lookup", "resolve", "alert", Severity.HIGH,
                 "10.10.0.53", "crowdstrike_falcon", "corp_edr",
@@ -203,11 +207,12 @@ def generate_threat_chain(
         )
         events.append(
             _make_event(
-                spec, actor, LogSourceType.EDR_NETWORK, start_ts + timedelta(seconds=255),
+                topo, actor, LogSourceType.EDR_NETWORK, start_ts + timedelta(seconds=255),
                 corr_id, 6, "Command and Control", "T1071.001",
                 "c2_https_beacon", "tcp_connect", "alert", Severity.CRITICAL,
                 c2_ip, "crowdstrike_falcon", "corp_edr",
                 {"process_name": "powershell.exe", "dst_domain": c2_domain, "dst_port": 443, "bytes_out": 4820, "bytes_in": 19240, "beacon_interval_sec": 60},
+                dst_ip_override=c2_ip,
             )
         )
 
@@ -215,7 +220,7 @@ def generate_threat_chain(
         # Step 1: Off-hours privileged SSO login
         events.append(
             _make_event(
-                spec, actor, LogSourceType.IDP_AUTH, start_ts,
+                topo, actor, LogSourceType.IDP_AUTH, start_ts,
                 corr_id, 1, "Initial Access", "T1078",
                 "anomalous_offhours_login", "user_login", "success", Severity.MEDIUM,
                 "10.10.2.20", "okta", "idp_sso",
@@ -225,7 +230,7 @@ def generate_threat_chain(
         # Step 2: Unauthorized IAM privilege escalation
         events.append(
             _make_event(
-                spec, actor, LogSourceType.IAM_AUDIT, start_ts + timedelta(seconds=65),
+                topo, actor, LogSourceType.IAM_AUDIT, start_ts + timedelta(seconds=65),
                 corr_id, 2, "Persistence", "T1098",
                 "iam_privilege_escalation", "iam:AttachUserPolicy", "alert", Severity.HIGH,
                 "10.10.0.10", "aws_iam", "cloud_iam",
@@ -235,7 +240,7 @@ def generate_threat_chain(
         # Step 3: Bulk database PII query
         events.append(
             _make_event(
-                spec, actor, LogSourceType.DB_AUDIT, start_ts + timedelta(seconds=150),
+                topo, actor, LogSourceType.DB_AUDIT, start_ts + timedelta(seconds=150),
                 corr_id, 3, "Collection", "T1530",
                 "bulk_sensitive_query", "select", "alert", Severity.HIGH,
                 "10.30.1.50", "postgresql", "primary_db",
@@ -251,7 +256,7 @@ def generate_threat_chain(
         # Step 4: Mass object storage download
         events.append(
             _make_event(
-                spec, actor, LogSourceType.STORAGE_ACCESS, start_ts + timedelta(seconds=240),
+                topo, actor, LogSourceType.STORAGE_ACCESS, start_ts + timedelta(seconds=240),
                 corr_id, 4, "Collection", "T1530",
                 "s3_mass_object_download", "GetObject", "alert", Severity.HIGH,
                 "10.30.2.10", "aws_s3", "object_storage",
@@ -261,11 +266,12 @@ def generate_threat_chain(
         # Step 5: Archive creation & external exfil on EDR endpoint
         events.append(
             _make_event(
-                spec, actor, LogSourceType.EDR_FILE, start_ts + timedelta(seconds=310),
+                topo, actor, LogSourceType.EDR_FILE, start_ts + timedelta(seconds=310),
                 corr_id, 5, "Exfiltration", "T1048",
                 "suspicious_archive_exfil", "file_write", "alert", Severity.CRITICAL,
                 "198.51.100.77", "crowdstrike_falcon", "corp_edr",
                 {"file_path": f"C:\\Users\\{actor.username}\\Downloads\\export_pii_2026.7z", "file_size_bytes": 418_000_000, "upload_destination": "mega.nz"},
+                dst_ip_override="198.51.100.77",
             )
         )
 
@@ -273,7 +279,7 @@ def generate_threat_chain(
         # Step 1: Cluster-wide Kubernetes secrets listing
         events.append(
             _make_event(
-                spec, actor, LogSourceType.K8S_AUDIT, start_ts,
+                topo, actor, LogSourceType.K8S_AUDIT, start_ts,
                 corr_id, 1, "Credential Access", "T1552.007",
                 "k8s_secrets_enumeration", "list:secrets", "alert", Severity.HIGH,
                 "10.40.0.1", "aws_eks", "k8s_cluster",
@@ -283,7 +289,7 @@ def generate_threat_chain(
         # Step 2: Secrets Manager bulk read
         events.append(
             _make_event(
-                spec, actor, LogSourceType.CLOUD_AUDIT, start_ts + timedelta(seconds=40),
+                topo, actor, LogSourceType.CLOUD_AUDIT, start_ts + timedelta(seconds=40),
                 corr_id, 2, "Credential Access", "T1552.007",
                 "secrets_manager_bulk_read", "secretsmanager:GetSecretValue", "alert", Severity.HIGH,
                 "10.40.0.10", "aws_secretsmanager", "secrets_vault",
@@ -293,7 +299,7 @@ def generate_threat_chain(
         # Step 3: Interactive pod exec lateral movement
         events.append(
             _make_event(
-                spec, actor, LogSourceType.K8S_AUDIT, start_ts + timedelta(seconds=95),
+                topo, actor, LogSourceType.K8S_AUDIT, start_ts + timedelta(seconds=95),
                 corr_id, 3, "Execution", "T1609",
                 "k8s_pod_exec_shell", "create:pods/exec", "alert", Severity.CRITICAL,
                 "10.40.0.1", "aws_eks", "k8s_cluster",

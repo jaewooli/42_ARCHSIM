@@ -17,6 +17,7 @@ from archsim.models import (
 )
 from archsim.predictor import predict_actors
 from archsim.simulator.baseline import generate_baseline_event
+from archsim.simulator.context import TopologyContext
 from archsim.simulator.threats import generate_threat_chain
 
 
@@ -28,6 +29,7 @@ def simulate_telemetry(
     cfg = scale or (prediction.scale_config if prediction else ScaleConfig())
     pred = prediction or predict_actors(spec, cfg)
     rng = random.Random(cfg.seed + 1000)
+    ctx = TopologyContext(spec)
 
     start_dt = cfg.start_time or datetime.now(timezone.utc).replace(microsecond=0) - timedelta(minutes=cfg.duration_minutes)
     if start_dt.tzinfo is None:
@@ -46,11 +48,11 @@ def simulate_telemetry(
                 for seq in range(2):
                     offset = rng.randint(0, max(1, window_sec // 3))
                     ts = start_dt + timedelta(seconds=offset)
-                    events.append(generate_baseline_event(rng, spec, actor, rng.choice(sources), ts, seq))
+                    events.append(generate_baseline_event(rng, spec, actor, rng.choice(sources), ts, seq, ctx=ctx))
             # Generate correlated multi-step attack chain
             chain_offset = rng.randint(0, max(1, window_sec - 360))
             chain_ts = start_dt + timedelta(seconds=chain_offset)
-            events.extend(generate_threat_chain(rng, spec, actor, chain_ts))
+            events.extend(generate_threat_chain(rng, spec, actor, chain_ts, ctx=ctx))
         else:
             mult = activity_mult.get(actor.behavior.activity_level, 1.0)
             mean_count = max(1.0, cfg.events_per_actor * mult)
@@ -62,7 +64,34 @@ def simulate_telemetry(
                 offset = rng.randint(0, window_sec)
                 ts = start_dt + timedelta(seconds=offset)
                 src = rng.choice(sources)
-                events.append(generate_baseline_event(rng, spec, actor, src, ts, seq))
+                ev = generate_baseline_event(rng, spec, actor, src, ts, seq, ctx=ctx)
+                events.append(ev)
+
+                # Emit correlated downstream hop when component has an outgoing edge in spec.edges
+                if seq % 2 == 0 and ev.dst_component in ctx.by_id:
+                    hop = ctx.next_hop_edge(ev.dst_component, rng)
+                    if hop is not None:
+                        edge, target_comp = hop
+                        corr_id = f"flow-{actor.actor_id}-{seq}"
+                        ev.correlation_id = corr_id
+                        hop_source = rng.choice(target_comp.log_sources)
+                        hop_ts = ts + timedelta(seconds=rng.randint(1, 3))
+                        upstream_ip = ctx.by_id[ev.dst_component].ip_address or actor.source_ip
+                        hop_ev = generate_baseline_event(
+                            rng,
+                            spec,
+                            actor,
+                            hop_source,
+                            hop_ts,
+                            seq * 100 + 1,
+                            ctx=ctx,
+                            correlation_id=corr_id,
+                            override_target=target_comp,
+                            src_ip_override=upstream_ip,
+                        )
+                        hop_ev.details["upstream_component"] = ev.dst_component
+                        hop_ev.details["edge_protocol"] = edge.protocol
+                        events.append(hop_ev)
 
     events.sort(key=lambda e: e.timestamp)
 

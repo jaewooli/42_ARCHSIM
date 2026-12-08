@@ -10,11 +10,13 @@ from typing import Any
 from archsim.models import (
     ActorCategory,
     ArchitectureSpec,
+    InfraComponent,
     LogSourceType,
     MockActor,
     SecurityEvent,
     Severity,
 )
+from archsim.simulator.context import TopologyContext
 
 BENIGN_OFFICE_PROCS = (
     ("explorer.exe", "chrome.exe", r"C:\Program Files\Google\Chrome\Application\chrome.exe --profile-directory=Default"),
@@ -71,15 +73,6 @@ BENIGN_CLOUD_OPS = (
 )
 
 
-def _vendor_for_source(spec: ArchitectureSpec, source: LogSourceType, actor: MockActor) -> tuple[str, str]:
-    for comp in spec.components:
-        if source in comp.log_sources:
-            return comp.vendor, comp.id
-    if actor.endpoint and source.value.startswith("edr_"):
-        return actor.endpoint.edr_vendor, "corp_edr"
-    return "generic_sensor", (actor.behavior.target_components[0] if actor.behavior.target_components else "core_infra")
-
-
 def generate_baseline_event(
     rng: random.Random,
     spec: ArchitectureSpec,
@@ -87,8 +80,20 @@ def generate_baseline_event(
     source: LogSourceType,
     ts: datetime,
     seq: int,
+    ctx: TopologyContext | None = None,
+    correlation_id: str | None = None,
+    override_target: InfraComponent | None = None,
+    src_ip_override: str | None = None,
 ) -> SecurityEvent:
-    vendor, dst_comp = _vendor_for_source(spec, source, actor)
+    topo = ctx or TopologyContext(spec)
+    if override_target is not None:
+        target_comp: InfraComponent | None = override_target
+        vendor = override_target.vendor
+        dst_comp = override_target.id
+        resolved_ip = override_target.ip_address or "10.30.0.10"
+    else:
+        target_comp, vendor, dst_comp, resolved_ip = topo.resolve_target(source, actor, rng)
+
     event_id = hashlib.sha256(f"{actor.actor_id}:{source.value}:{ts.isoformat()}:{seq}".encode()).hexdigest()[:20]
     hostname = actor.endpoint.hostname if actor.endpoint else None
     edr_aid = actor.endpoint.edr_agent_id if actor.endpoint else None
@@ -97,7 +102,7 @@ def generate_baseline_event(
     action = "activity"
     outcome: Any = "success"
     severity = Severity.INFO
-    dst_ip = f"10.10.{rng.randint(1, 50)}.{rng.randint(10, 240)}"
+    dst_ip = resolved_ip
     details: dict[str, Any] = {}
 
     if source == LogSourceType.EDR_PROCESS:
@@ -146,11 +151,15 @@ def generate_baseline_event(
         domain = rng.choice(BENIGN_DOMAINS)
         event_type = "dns_query"
         action = "resolve"
-        dst_ip = "10.10.0.53"
+        dns_comps = topo.by_log_source.get(LogSourceType.DNS_QUERY, [])
+        dns_server_ip = (dns_comps[0].ip_address if dns_comps else None) or "10.10.0.53"
+        if target_comp is None:
+            dst_ip = dns_server_ip
         details = {
             "query_name": domain,
             "query_type": rng.choice(("A", "AAAA", "HTTPS")),
             "rcode": "NOERROR",
+            "dns_server_ip": dns_server_ip,
             "resolved_ip": f"13.{rng.randint(20, 240)}.{rng.randint(1, 250)}.{rng.randint(1, 250)}",
         }
 
@@ -282,6 +291,8 @@ def generate_baseline_event(
             "attachment": None,
         }
 
+    enriched_details = {**topo.component_context_details(target_comp), **details}
+
     return SecurityEvent(
         event_id=event_id,
         timestamp=ts,
@@ -294,11 +305,12 @@ def generate_baseline_event(
         actor_id=actor.actor_id,
         actor_category=actor.category,
         username=actor.username,
-        src_ip=actor.source_ip,
+        src_ip=src_ip_override or actor.source_ip,
         dst_ip=dst_ip,
         dst_component=dst_comp,
         hostname=hostname,
         edr_agent_id=edr_aid,
-        details=details,
+        details=enriched_details,
+        correlation_id=correlation_id,
         labels={"is_malicious": False},
     )
