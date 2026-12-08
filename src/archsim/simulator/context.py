@@ -7,6 +7,7 @@ from typing import Any
 
 from archsim.models import (
     ArchitectureSpec,
+    AssetType,
     InfraComponent,
     InfraEdge,
     LogSourceType,
@@ -32,6 +33,9 @@ class TopologyContext:
 
     def default_env(self) -> str:
         return self.spec.environments[0] if self.spec.environments else "production"
+
+    def has_any_asset_type(self, asset_types: tuple[AssetType, ...]) -> bool:
+        return any(comp.type in asset_types for comp in self.spec.components)
 
     def component_context_details(self, comp: InfraComponent | None) -> dict[str, Any]:
         """Build environment, FQDN, and tag metadata for an event's details payload."""
@@ -90,6 +94,7 @@ class TopologyContext:
         fallback_vendor: str,
         fallback_comp: str,
         fallback_ip: str,
+        preferred_asset_types: tuple[AssetType, ...] = (),
     ) -> tuple[InfraComponent | None, str, str, str]:
         """Resolve an internal threat target component with fixed IP/FQDN."""
         exact = self.by_id.get(fallback_comp)
@@ -98,6 +103,10 @@ class TopologyContext:
 
         candidates = self.by_log_source.get(source, [])
         if candidates:
+            for asset_type in preferred_asset_types:
+                for comp in candidates:
+                    if comp.type == asset_type:
+                        return comp, comp.vendor, comp.id, comp.ip_address or fallback_ip
             for comp in candidates:
                 if comp.vendor == fallback_vendor:
                     return comp, comp.vendor, comp.id, comp.ip_address or fallback_ip

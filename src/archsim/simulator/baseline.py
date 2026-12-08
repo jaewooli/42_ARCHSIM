@@ -11,6 +11,7 @@ from typing import Any
 from archsim.models import (
     ActorCategory,
     ArchitectureSpec,
+    AssetType,
     InfraComponent,
     LogSourceType,
     MockActor,
@@ -120,6 +121,42 @@ BENIGN_IAM_OPS = (
     ("secretsmanager:GetSecretValue", "arn:aws:secretsmanager:ap-northeast-2:123456789012:secret:app/config"),
 )
 
+CLOUD_OPS_BY_ASSET_TYPE: dict[AssetType, tuple[tuple[str, str], ...]] = {
+    AssetType.OBJECT_STORAGE: (
+        ("s3:GetObject", "arn:aws:s3:::corp-app-assets/config/settings.json"),
+        ("s3:ListBucket", "arn:aws:s3:::corp-app-assets"),
+    ),
+    AssetType.SECRETS_MANAGER: (
+        ("secretsmanager:GetSecretValue", "arn:aws:secretsmanager:ap-northeast-2:123456789012:secret:app/config"),
+        ("kms:Decrypt", "arn:aws:kms:ap-northeast-2:123456789012:key/a1b2c3d4"),
+    ),
+    AssetType.KUBERNETES: (
+        ("eks:DescribeCluster", "arn:aws:eks:ap-northeast-2:123456789012:cluster/prod"),
+        ("ecr:GetAuthorizationToken", "arn:aws:ecr:ap-northeast-2:123456789012:repository/backend"),
+    ),
+    AssetType.CICD: (
+        ("codebuild:StartBuild", "arn:aws:codebuild:ap-northeast-2:123456789012:project/core"),
+        ("ecr:GetAuthorizationToken", "arn:aws:ecr:ap-northeast-2:123456789012:repository/backend"),
+        ("sts:AssumeRoleWithWebIdentity", "arn:aws:iam::123456789012:role/GitHubActionsDeploy"),
+    ),
+    AssetType.CONTAINER_REGISTRY: (
+        ("ecr:GetAuthorizationToken", "arn:aws:ecr:ap-northeast-2:123456789012:repository/backend"),
+        ("ecr:BatchGetImage", "arn:aws:ecr:ap-northeast-2:123456789012:repository/backend"),
+    ),
+    AssetType.SERVERLESS: (
+        ("lambda:InvokeFunction", "arn:aws:lambda:ap-northeast-2:123456789012:function:api-handler"),
+        ("kms:Decrypt", "arn:aws:kms:ap-northeast-2:123456789012:key/a1b2c3d4"),
+    ),
+    AssetType.IAM: (
+        ("sts:AssumeRole", "arn:aws:iam::123456789012:role/AppReadOnly"),
+        ("iam:GetRole", "arn:aws:iam::123456789012:role/AdminRole"),
+    ),
+    AssetType.SIEM: (
+        ("ec2:DescribeInstances", "arn:aws:ec2:ap-northeast-2:123456789012:instance/*"),
+        ("sts:AssumeRole", "arn:aws:iam::123456789012:role/SecurityAudit"),
+    ),
+}
+
 ACTION_TO_LOG_SOURCES: dict[str, tuple[LogSourceType, ...]] = {
     "sso_login": (LogSourceType.IDP_AUTH,),
     "login": (LogSourceType.IDP_AUTH,),
@@ -219,6 +256,7 @@ def generate_baseline_event(
     outcome: Any = "success"
     severity = Severity.INFO
     dst_ip = resolved_ip
+    src_ip = src_ip_override or actor.source_ip
     details: dict[str, Any] = {}
     labels: dict[str, Any] = {"is_malicious": False}
 
@@ -467,7 +505,9 @@ def generate_baseline_event(
 
     elif source == LogSourceType.CLOUD_AUDIT:
         typical = set(actor.behavior.typical_actions)
-        if "cspm_describe" in typical and rng.random() < 0.5:
+        if target_comp is not None and target_comp.type in CLOUD_OPS_BY_ASSET_TYPE:
+            api_call, resource_arn = rng.choice(CLOUD_OPS_BY_ASSET_TYPE[target_comp.type])
+        elif "cspm_describe" in typical and rng.random() < 0.5:
             api_call, resource_arn = ("ec2:DescribeInstances", "arn:aws:ec2:ap-northeast-2:123456789012:instance/*")
         elif "iam_assume_role" in typical and rng.random() < 0.5:
             api_call, resource_arn = ("sts:AssumeRole", "arn:aws:iam::123456789012:role/AdminRole")
@@ -487,7 +527,23 @@ def generate_baseline_event(
     elif source == LogSourceType.DB_AUDIT:
         typical = set(actor.behavior.typical_actions)
         priv = actor.behavior.privilege_level
-        if (
+        if target_comp is not None and target_comp.type == AssetType.CACHE:
+            op, key_name = rng.choice(
+                (
+                    ("GET", f"session:{actor.username}"),
+                    ("SETEX", f"ratelimit:{actor.username}"),
+                    ("HGET", f"feature_flags:{actor.category.value}"),
+                )
+            )
+            event_type = "cache_command"
+            action = op.lower()
+            details = {
+                "cache_engine": "redis",
+                "command": op,
+                "key": key_name,
+                "duration_ms": rng.randint(1, 8),
+            }
+        elif (
             not actor.is_threat
             and actor.category == ActorCategory.PRIVILEGED_ADMIN
             and rng.random() < 0.12
@@ -548,6 +604,8 @@ def generate_baseline_event(
         }
 
     elif source == LogSourceType.EMAIL_SECURITY:
+        if src_ip_override is None:
+            src_ip = f"54.{rng.randint(10, 220)}.{rng.randint(1, 250)}.{rng.randint(2, 250)}"
         event_type = "email_delivery"
         action = "deliver"
         details = {
@@ -578,7 +636,7 @@ def generate_baseline_event(
         actor_id=actor.actor_id,
         actor_category=actor.category,
         username=actor.username,
-        src_ip=src_ip_override or actor.source_ip,
+        src_ip=src_ip,
         dst_ip=dst_ip,
         dst_component=dst_comp,
         hostname=hostname,

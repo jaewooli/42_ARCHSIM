@@ -224,7 +224,7 @@ def materialize_actors(
                     i,
                     edr_vendor,
                     (("macos", "macOS 14.6"), ("linux", "Ubuntu 24.04 LTS"), ("windows", "Windows 11 23H2")),
-                    ip_prefix="10.24",
+                    ip_prefix=ZONE_SUBNET_PREFIX[NetworkZone.CORPORATE],
                 )
                 actors.append(
                     MockActor(
@@ -259,7 +259,7 @@ def materialize_actors(
                     i,
                     edr_vendor,
                     (("macos", "macOS 14.6"), ("linux", "Ubuntu 24.04 LTS")),
-                    ip_prefix="10.90",
+                    ip_prefix=ZONE_SUBNET_PREFIX[NetworkZone.MANAGEMENT],
                 )
                 actors.append(
                     MockActor(
@@ -324,7 +324,7 @@ def materialize_actors(
                         display_name=f"CI/CD Pipeline Runner #{i}",
                         department="DevOps",
                         role="Deployment Automation",
-                        source_ip=_random_ip(rng, "10.80"),
+                        source_ip=_random_ip(rng, ZONE_SUBNET_PREFIX[NetworkZone.MANAGEMENT]),
                         geo_country="US",
                         user_agent="GitHub-Actions-Runner/2.317.0",
                         behavior=BehaviorProfile(
@@ -349,7 +349,7 @@ def materialize_actors(
                         display_name=f"Security Telemetry Agent ({agent_kind})",
                         department="SecOps",
                         role="Security Sensor / Scanner",
-                        source_ip=_random_ip(rng, "10.95"),
+                        source_ip=_random_ip(rng, ZONE_SUBNET_PREFIX[NetworkZone.MANAGEMENT]),
                         geo_country="KR",
                         user_agent="SecOps-Scanner/4.2",
                         behavior=BehaviorProfile(
@@ -393,7 +393,7 @@ def materialize_actors(
                         actor_id=actor_id,
                         category=cat,
                         nature=cohort.nature,
-                        username=f"threat_ext_{i:03d}",
+                        username="anonymous",
                         display_name=f"External Threat Actor #{i}",
                         role="External Attacker",
                         source_ip=_random_ip(rng, f"{rng.choice([45, 91, 185, 194])}.{rng.randint(10, 240)}"),
@@ -418,7 +418,7 @@ def materialize_actors(
                 ep = _make_endpoint(
                     rng,
                     dept[:3].upper(),
-                    900 + i,
+                    100 + i,
                     edr_vendor,
                     (("windows", "Windows 11 23H2"),),
                     ip_prefix=ZONE_SUBNET_PREFIX[NetworkZone.CORPORATE],
@@ -428,7 +428,7 @@ def materialize_actors(
                         actor_id=actor_id,
                         category=cat,
                         nature=cohort.nature,
-                        username=f"{short_user}_comp",
+                        username=short_user,
                         display_name=f"{full_name} (Compromised Endpoint)",
                         email=f"{short_user}@{domain}",
                         department=dept,
@@ -455,18 +455,18 @@ def materialize_actors(
                 dept = rng.choice(("Finance", "PlatformEng", "DBA"))
                 ep = _make_endpoint(
                     rng,
-                    "INS",
-                    800 + i,
+                    dept[:3].upper(),
+                    200 + i,
                     edr_vendor,
                     (("macos", "macOS 14.6"), ("windows", "Windows 11 23H2")),
-                    ip_prefix="10.22",
+                    ip_prefix=ZONE_SUBNET_PREFIX[NetworkZone.CORPORATE],
                 )
                 actors.append(
                     MockActor(
                         actor_id=actor_id,
                         category=cat,
                         nature=cohort.nature,
-                        username=f"ins_{short_user}",
+                        username=short_user,
                         display_name=f"{full_name} (Insider Risk)",
                         email=f"{short_user}@{domain}",
                         department=dept,
@@ -491,12 +491,13 @@ def materialize_actors(
 
             elif cat == ActorCategory.COMPROMISED_SERVICE:
                 svc = SERVICE_NAMES[(i - 1) % len(SERVICE_NAMES)]
+                suffix = f"-{i}" if i > len(SERVICE_NAMES) else ""
                 actors.append(
                     MockActor(
                         actor_id=actor_id,
                         category=cat,
                         nature=cohort.nature,
-                        username=f"svc-{svc}-hijacked-{i}",
+                        username=f"svc-{svc}{suffix}",
                         display_name=f"Hijacked Workload Identity ({svc})",
                         department="Workloads",
                         role="Compromised Service Account",

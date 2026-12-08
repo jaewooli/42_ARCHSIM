@@ -9,6 +9,7 @@ from typing import Any
 
 from archsim.models import (
     ArchitectureSpec,
+    AssetType,
     LogSourceType,
     MockActor,
     SecurityEvent,
@@ -36,9 +37,15 @@ def _make_event(
     fallback_comp: str,
     details: dict[str, Any],
     dst_ip_override: str | None = None,
+    src_ip_override: str | None = None,
+    preferred_asset_types: tuple[AssetType, ...] = (),
 ) -> SecurityEvent:
     comp, vendor, dst_comp, resolved_ip = topo.resolve_threat_target(
-        source, fallback_vendor, fallback_comp, fallback_dst_ip
+        source,
+        fallback_vendor,
+        fallback_comp,
+        fallback_dst_ip,
+        preferred_asset_types=preferred_asset_types,
     )
     dst_ip = dst_ip_override if dst_ip_override is not None else resolved_ip
     ep_meta = _endpoint_meta(actor) if source.value.startswith("edr_") else {}
@@ -56,7 +63,7 @@ def _make_event(
         actor_id=actor.actor_id,
         actor_category=actor.category,
         username=actor.username,
-        src_ip=actor.source_ip,
+        src_ip=src_ip_override or actor.source_ip,
         dst_ip=dst_ip,
         dst_component=dst_comp,
         hostname=actor.endpoint.hostname if actor.endpoint else None,
@@ -95,6 +102,7 @@ def generate_threat_chain(
                     "http_recon_scan", "get", "failure", Severity.LOW,
                     "10.10.1.10", "aws_alb", "public_alb",
                     {"http_method": "GET", "uri_path": path, "status_code": 404, "user_agent": actor.user_agent},
+                    preferred_asset_types=(AssetType.LOAD_BALANCER, AssetType.WEB_APP, AssetType.API_GATEWAY, AssetType.CDN),
                 )
             )
         # Step 2: Credential stuffing attempts
@@ -106,6 +114,7 @@ def generate_threat_chain(
                     "credential_stuffing", "user_login", "failure", Severity.MEDIUM,
                     "10.10.2.20", "okta", "idp_sso",
                     {"target_username": target_user, "failure_reason": "LOCKED_OR_INVALID", "geo_country": actor.geo_country, "user_agent": actor.user_agent},
+                    preferred_asset_types=(AssetType.IDP_SSO, AssetType.ACTIVE_DIRECTORY),
                 )
             )
         # Step 3: SQLi & Path traversal exploit probe blocked by WAF
@@ -122,12 +131,14 @@ def generate_threat_chain(
                     "waf_rule_matched": "AWSManagedRulesSQLiRuleSet:SQLi_BODY",
                     "status_code": 403,
                 },
+                preferred_asset_types=(AssetType.WAF, AssetType.CDN),
             )
         )
 
     elif scenario == "phishing_edr_c2":
         c2_domain = rng.choice(("cdn-telemetry-sync.xyz", "update-auth-cloud.top", "ms-office-cdn.cc"))
         c2_ip = f"185.{rng.randint(20, 220)}.{rng.randint(10, 240)}.{rng.randint(5, 250)}"
+        phish_sender_ip = f"185.{rng.randint(20, 220)}.{rng.randint(10, 240)}.{rng.randint(5, 250)}"
         os_type = actor.endpoint.os_type if actor.endpoint else "windows"
         office_pid = rng.randint(2000, 9000)
         shell_pid = rng.randint(10000, 25000)
@@ -135,7 +146,7 @@ def generate_threat_chain(
         cred_pid = rng.randint(40001, 55000)
         attachment = "Invoice_2026_Urgent.xlsm" if os_type == "windows" else "Invoice_2026_Urgent.docm"
 
-        # Step 1: Phishing email delivered
+        # Step 1: Phishing email delivered from external sender IP
         events.append(
             _make_event(
                 topo, actor, LogSourceType.EMAIL_SECURITY, start_ts,
@@ -149,6 +160,8 @@ def generate_threat_chain(
                     "attachment": attachment,
                     "spf": "softfail",
                 },
+                src_ip_override=phish_sender_ip,
+                preferred_asset_types=(AssetType.EMAIL_GATEWAY,),
             )
         )
 
@@ -250,6 +263,7 @@ def generate_threat_chain(
                 actor.source_ip, "crowdstrike_falcon", "corp_edr",
                 exec_details,
                 dst_ip_override=actor.source_ip,
+                preferred_asset_types=(AssetType.EDR, AssetType.WORKSTATION),
             )
         )
         # Step 3: Account / host discovery
@@ -261,6 +275,7 @@ def generate_threat_chain(
                 actor.source_ip, "crowdstrike_falcon", "corp_edr",
                 disc_details,
                 dst_ip_override=actor.source_ip,
+                preferred_asset_types=(AssetType.EDR, AssetType.WORKSTATION),
             )
         )
         # Step 4: OS-specific credential access attempt
@@ -272,6 +287,7 @@ def generate_threat_chain(
                 actor.source_ip, "crowdstrike_falcon", "corp_edr",
                 cred_details,
                 dst_ip_override=actor.source_ip,
+                preferred_asset_types=(AssetType.EDR, AssetType.WORKSTATION),
             )
         )
         # Step 5: C2 DNS lookup & outbound beacon
@@ -282,6 +298,7 @@ def generate_threat_chain(
                 "suspicious_dns_lookup", "resolve", "alert", Severity.HIGH,
                 "10.10.0.53", "crowdstrike_falcon", "corp_edr",
                 {"query_name": c2_domain, "query_type": "A", "resolved_ip": c2_ip, "process_name": c2_proc},
+                preferred_asset_types=(AssetType.EDR, AssetType.WORKSTATION),
             )
         )
         events.append(
@@ -292,6 +309,7 @@ def generate_threat_chain(
                 c2_ip, "crowdstrike_falcon", "corp_edr",
                 {"process_name": c2_proc, "dst_domain": c2_domain, "dst_port": 443, "bytes_out": 4820, "bytes_in": 19240, "beacon_interval_sec": 60},
                 dst_ip_override=c2_ip,
+                preferred_asset_types=(AssetType.EDR, AssetType.WORKSTATION),
             )
         )
 
@@ -304,6 +322,7 @@ def generate_threat_chain(
                 "anomalous_offhours_login", "user_login", "success", Severity.MEDIUM,
                 "10.10.2.20", "okta", "idp_sso",
                 {"app_name": "AWS Production Console", "off_hours_anomaly": True, "geo_country": actor.geo_country},
+                preferred_asset_types=(AssetType.IDP_SSO, AssetType.ACTIVE_DIRECTORY),
             )
         )
         # Step 2: Unauthorized IAM privilege escalation
@@ -314,34 +333,39 @@ def generate_threat_chain(
                 "iam_privilege_escalation", "iam:AttachUserPolicy", "alert", Severity.HIGH,
                 "10.10.0.10", "aws_iam", "cloud_iam",
                 {"policy_arn": "arn:aws:iam::aws:policy/AdministratorAccess", "target_user": actor.username},
+                preferred_asset_types=(AssetType.IAM, AssetType.ACTIVE_DIRECTORY),
             )
         )
-        # Step 3: Bulk database PII query
-        events.append(
-            _make_event(
-                topo, actor, LogSourceType.DB_AUDIT, start_ts + timedelta(seconds=150),
-                corr_id, 3, "Collection", "T1530",
-                "bulk_sensitive_query", "select", "alert", Severity.HIGH,
-                "10.30.1.50", "postgresql", "primary_db",
-                {
-                    "database": "prod_core",
-                    "table": "customer_pii",
-                    "sql_statement": "SELECT full_name, ssn_hash, email, billing_card_token FROM customer_pii;",
-                    "rows_returned": 185420,
-                    "duration_ms": 6420,
-                },
+        # Step 3: Bulk database PII query (only when a database or data warehouse exists)
+        if topo.has_any_asset_type((AssetType.DATABASE, AssetType.DATA_WAREHOUSE)):
+            events.append(
+                _make_event(
+                    topo, actor, LogSourceType.DB_AUDIT, start_ts + timedelta(seconds=150),
+                    corr_id, 3, "Collection", "T1530",
+                    "bulk_sensitive_query", "select", "alert", Severity.HIGH,
+                    "10.30.1.50", "postgresql", "primary_db",
+                    {
+                        "database": "prod_core",
+                        "table": "customer_pii",
+                        "sql_statement": "SELECT full_name, ssn_hash, email, billing_card_token FROM customer_pii;",
+                        "rows_returned": 185420,
+                        "duration_ms": 6420,
+                    },
+                    preferred_asset_types=(AssetType.DATABASE, AssetType.DATA_WAREHOUSE),
+                )
             )
-        )
-        # Step 4: Mass object storage download
-        events.append(
-            _make_event(
-                topo, actor, LogSourceType.STORAGE_ACCESS, start_ts + timedelta(seconds=240),
-                corr_id, 4, "Collection", "T1530",
-                "s3_mass_object_download", "GetObject", "alert", Severity.HIGH,
-                "10.30.2.10", "aws_s3", "object_storage",
-                {"bucket": "prod-sensitive-exports", "objects_downloaded": 412, "bytes_transferred": 942_000_000},
+        # Step 4: Mass object storage download (only when object storage exists)
+        if topo.has_any_asset_type((AssetType.OBJECT_STORAGE,)):
+            events.append(
+                _make_event(
+                    topo, actor, LogSourceType.STORAGE_ACCESS, start_ts + timedelta(seconds=240),
+                    corr_id, 4, "Collection", "T1530",
+                    "s3_mass_object_download", "GetObject", "alert", Severity.HIGH,
+                    "10.30.2.10", "aws_s3", "object_storage",
+                    {"bucket": "prod-sensitive-exports", "objects_downloaded": 412, "bytes_transferred": 942_000_000},
+                    preferred_asset_types=(AssetType.OBJECT_STORAGE,),
+                )
             )
-        )
         # Step 5: Archive creation & external exfil on EDR endpoint
         os_type = actor.endpoint.os_type if actor.endpoint else "windows"
         if os_type == "macos":
@@ -358,6 +382,7 @@ def generate_threat_chain(
                 "198.51.100.77", "crowdstrike_falcon", "corp_edr",
                 {"file_path": exfil_path, "file_size_bytes": 418_000_000, "upload_destination": "mega.nz"},
                 dst_ip_override="198.51.100.77",
+                preferred_asset_types=(AssetType.EDR, AssetType.WORKSTATION),
             )
         )
 
@@ -370,18 +395,32 @@ def generate_threat_chain(
                 "k8s_secrets_enumeration", "list:secrets", "alert", Severity.HIGH,
                 "10.40.0.1", "aws_eks", "k8s_cluster",
                 {"verb": "list", "resource": "secrets", "namespace": "*", "response_code": 200, "secret_count": 47},
+                preferred_asset_types=(AssetType.KUBERNETES,),
             )
         )
-        # Step 2: Secrets Manager bulk read
-        events.append(
-            _make_event(
-                topo, actor, LogSourceType.CLOUD_AUDIT, start_ts + timedelta(seconds=40),
-                corr_id, 2, "Credential Access", "T1552.007",
-                "secrets_manager_bulk_read", "secretsmanager:GetSecretValue", "alert", Severity.HIGH,
-                "10.40.0.10", "aws_secretsmanager", "secrets_vault",
-                {"secret_ids_accessed": ["prod/db/master", "prod/stripe/api_key", "prod/jwt/signing_key"], "region": "ap-northeast-2"},
+        # Step 2: Secrets Manager bulk read or IAM credential enumeration
+        if topo.has_any_asset_type((AssetType.SECRETS_MANAGER,)):
+            events.append(
+                _make_event(
+                    topo, actor, LogSourceType.CLOUD_AUDIT, start_ts + timedelta(seconds=40),
+                    corr_id, 2, "Credential Access", "T1552.007",
+                    "secrets_manager_bulk_read", "secretsmanager:GetSecretValue", "alert", Severity.HIGH,
+                    "10.40.0.10", "aws_secretsmanager", "secrets_vault",
+                    {"secret_ids_accessed": ["prod/db/master", "prod/stripe/api_key", "prod/jwt/signing_key"], "region": "ap-northeast-2"},
+                    preferred_asset_types=(AssetType.SECRETS_MANAGER,),
+                )
             )
-        )
+        elif topo.has_any_asset_type((AssetType.IAM,)):
+            events.append(
+                _make_event(
+                    topo, actor, LogSourceType.IAM_AUDIT, start_ts + timedelta(seconds=40),
+                    corr_id, 2, "Credential Access", "T1552.007",
+                    "iam_credential_enumeration", "iam:ListAccessKeys", "alert", Severity.HIGH,
+                    "10.60.0.10", "aws_iam", "cloud_iam",
+                    {"target_scope": "all_users", "region": "ap-northeast-2"},
+                    preferred_asset_types=(AssetType.IAM,),
+                )
+            )
         # Step 3: Interactive pod exec lateral movement
         events.append(
             _make_event(
@@ -390,6 +429,7 @@ def generate_threat_chain(
                 "k8s_pod_exec_shell", "create:pods/exec", "alert", Severity.CRITICAL,
                 "10.40.0.1", "aws_eks", "k8s_cluster",
                 {"verb": "create", "resource": "pods/exec", "namespace": "payments", "pod": "payments-api-7f8d9c-x2k9p", "command": "/bin/sh -c 'env && curl http://169.254.169.254/latest/meta-data/'"},
+                preferred_asset_types=(AssetType.KUBERNETES,),
             )
         )
 
