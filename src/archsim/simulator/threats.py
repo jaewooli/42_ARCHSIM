@@ -40,7 +40,7 @@ def _make_event(
         source, fallback_vendor, fallback_comp, fallback_dst_ip
     )
     dst_ip = dst_ip_override if dst_ip_override is not None else resolved_ip
-    enriched_details = {**topo.component_context_details(comp), **details}
+    enriched_details = {**details, **topo.component_context_details(comp)}
     eid = hashlib.sha256(f"{correlation_id}:{step}:{ts.isoformat()}".encode()).hexdigest()[:20]
     return SecurityEvent(
         event_id=eid,

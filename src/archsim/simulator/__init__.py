@@ -90,6 +90,7 @@ def simulate_telemetry(
     if start_dt.tzinfo is None:
         start_dt = start_dt.replace(tzinfo=timezone.utc)
     window_sec = max(60, cfg.duration_minutes * 60)
+    end_dt = start_dt + timedelta(seconds=window_sec)
 
     events: list[SecurityEvent] = []
     activity_mult = {"low": 0.6, "medium": 1.0, "high": 1.6, "burst": 1.2}
@@ -97,6 +98,7 @@ def simulate_telemetry(
 
     for actor in pred.actors:
         sources = actor.log_sources or fallback_sources
+        actor_source_set = set(sources)
         if actor.is_threat:
             # Generate 1-2 background normal events for compromised/insider actors to blend in
             if actor.endpoint is not None:
@@ -114,7 +116,17 @@ def simulate_telemetry(
                 actor.behavior.active_hours_utc,
                 prefer_off_hours=prefer_off_hours,
             )
-            events.extend(generate_threat_chain(rng, spec, actor, chain_ts, ctx=ctx))
+            chain_events = generate_threat_chain(rng, spec, actor, chain_ts, ctx=ctx)
+            if chain_events and chain_events[-1].timestamp > end_dt:
+                anchor = start_dt if chain_ts >= end_dt else chain_ts
+                available_sec = max(1, int((end_dt - anchor).total_seconds()))
+                span_sec = max(1.0, (chain_events[-1].timestamp - chain_events[0].timestamp).total_seconds())
+                base_ts = chain_events[0].timestamp
+                for cev in chain_events:
+                    rel = (cev.timestamp - base_ts).total_seconds()
+                    scaled_sec = min(available_sec, int(round((rel / span_sec) * available_sec)))
+                    cev.timestamp = anchor + timedelta(seconds=scaled_sec)
+            events.extend(chain_events)
         else:
             mult = activity_mult.get(actor.behavior.activity_level, 1.0)
             mean_count = max(1.0, cfg.events_per_actor * mult)
@@ -138,31 +150,33 @@ def simulate_telemetry(
                 ev = generate_baseline_event(rng, spec, actor, src, ts, seq, ctx=ctx)
                 events.append(ev)
 
-                # Emit correlated downstream hop when component has an outgoing edge in spec.edges
+                # Emit correlated downstream hop when component has an outgoing edge and actor is authorized for target log sources
                 if seq % 2 == 0 and ev.dst_component in ctx.by_id:
                     hop = ctx.next_hop_edge(ev.dst_component, rng)
                     if hop is not None:
                         edge, target_comp = hop
-                        corr_id = f"flow-{actor.actor_id}-{seq}"
-                        ev.correlation_id = corr_id
-                        hop_source = rng.choice(target_comp.log_sources)
-                        hop_ts = ts + timedelta(seconds=rng.randint(1, 3))
-                        upstream_ip = ctx.by_id[ev.dst_component].ip_address or actor.source_ip
-                        hop_ev = generate_baseline_event(
-                            rng,
-                            spec,
-                            actor,
-                            hop_source,
-                            hop_ts,
-                            seq * 100 + 1,
-                            ctx=ctx,
-                            correlation_id=corr_id,
-                            override_target=target_comp,
-                            src_ip_override=upstream_ip,
-                        )
-                        hop_ev.details["upstream_component"] = ev.dst_component
-                        hop_ev.details["edge_protocol"] = edge.protocol
-                        events.append(hop_ev)
+                        eligible_sources = [s for s in target_comp.log_sources if s in actor_source_set]
+                        if eligible_sources:
+                            corr_id = f"flow-{actor.actor_id}-{seq}"
+                            ev.correlation_id = corr_id
+                            hop_source = rng.choice(eligible_sources)
+                            hop_ts = min(end_dt, ts + timedelta(seconds=rng.randint(1, 3)))
+                            upstream_ip = ctx.by_id[ev.dst_component].ip_address or actor.source_ip
+                            hop_ev = generate_baseline_event(
+                                rng,
+                                spec,
+                                actor,
+                                hop_source,
+                                hop_ts,
+                                seq * 100 + 1,
+                                ctx=ctx,
+                                correlation_id=corr_id,
+                                override_target=target_comp,
+                                src_ip_override=upstream_ip,
+                            )
+                            hop_ev.details["upstream_component"] = ev.dst_component
+                            hop_ev.details["edge_protocol"] = edge.protocol
+                            events.append(hop_ev)
 
     events.sort(key=lambda e: e.timestamp)
 

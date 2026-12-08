@@ -15,7 +15,9 @@ from archsim.models import (
     BehaviorProfile,
     EndpointProfile,
     MockActor,
+    NetworkZone,
 )
+from archsim.parsers.base import ZONE_SUBNET_PREFIX
 
 FIRST_NAMES = (
     "Minjun", "Seoyeon", "Jihoon", "Hayeon", "Doyun", "Sujin", "Hyunwoo", "Yujin",
@@ -187,7 +189,7 @@ def materialize_actors(
                     i,
                     edr_vendor,
                     (("windows", "Windows 11 23H2"), ("macos", "macOS 14.6")),
-                    ip_prefix="10.20",
+                    ip_prefix=ZONE_SUBNET_PREFIX[NetworkZone.CORPORATE],
                 )
                 actors.append(
                     MockActor(
@@ -297,7 +299,7 @@ def materialize_actors(
                         display_name=f"Service Account ({svc_user})",
                         department="Workloads",
                         role="Workload Machine Identity",
-                        source_ip=_random_ip(rng, "10.40"),
+                        source_ip=_random_ip(rng, ZONE_SUBNET_PREFIX[NetworkZone.PRIVATE_APP]),
                         geo_country="KR",
                         user_agent="archsim-service-mesh/1.4",
                         behavior=BehaviorProfile(
@@ -419,7 +421,7 @@ def materialize_actors(
                     900 + i,
                     edr_vendor,
                     (("windows", "Windows 11 23H2"),),
-                    ip_prefix="10.20",
+                    ip_prefix=ZONE_SUBNET_PREFIX[NetworkZone.CORPORATE],
                 )
                 actors.append(
                     MockActor(
@@ -474,7 +476,7 @@ def materialize_actors(
                         user_agent=USER_AGENTS_HUMAN[1],
                         endpoint=ep,
                         behavior=BehaviorProfile(
-                            active_hours_utc=(15, 22),
+                            active_hours_utc=(0, 10),
                             activity_level="burst",
                             privilege_level="elevated",
                             typical_actions=["off_hours_login", "iam_escalate", "bulk_db_dump", "s3_mass_download"],
@@ -498,7 +500,7 @@ def materialize_actors(
                         display_name=f"Hijacked Workload Identity ({svc})",
                         department="Workloads",
                         role="Compromised Service Account",
-                        source_ip=_random_ip(rng, "10.40"),
+                        source_ip=_random_ip(rng, ZONE_SUBNET_PREFIX[NetworkZone.PRIVATE_APP]),
                         geo_country="KR",
                         user_agent="kubectl/v1.30.1 (linux/amd64)",
                         behavior=BehaviorProfile(

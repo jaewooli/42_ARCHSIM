@@ -291,7 +291,7 @@ def generate_baseline_event(
             "attachment": None,
         }
 
-    enriched_details = {**topo.component_context_details(target_comp), **details}
+    enriched_details = {**details, **topo.component_context_details(target_comp)}
 
     return SecurityEvent(
         event_id=event_id,

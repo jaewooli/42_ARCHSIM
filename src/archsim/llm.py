@@ -21,12 +21,13 @@ def _is_truthy(val: str | None) -> bool:
     return (val or "").strip().lower() in ("1", "true", "yes")
 
 
-def _load_dotenv_file(dotenv_path: Path | None = None) -> None:
-    """Load key=value pairs from a .env file without overriding existing environment variables."""
+def _read_dotenv_file(dotenv_path: Path | None = None) -> dict[str, str]:
+    """Read key=value pairs from a .env file without mutating os.environ."""
     target = dotenv_path or (Path.cwd() / ".env")
     if not target.is_file():
-        return
+        return {}
 
+    parsed: dict[str, str] = {}
     for raw_line in target.read_text(encoding="utf-8").splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#"):
@@ -42,7 +43,8 @@ def _load_dotenv_file(dotenv_path: Path | None = None) -> None:
             continue
         if len(val) >= 2 and ((val[0] == '"' and val[-1] == '"') or (val[0] == "'" and val[-1] == "'")):
             val = val[1:-1]
-        os.environ.setdefault(key, val)
+        parsed.setdefault(key, val)
+    return parsed
 
 
 class LLMConfig(BaseModel):
@@ -66,18 +68,17 @@ class LLMConfig(BaseModel):
         if _is_truthy(os.getenv("ARCHSIM_LLM_DISABLED")):
             return None
 
-        if load_dotenv:
-            _load_dotenv_file(dotenv_path)
-            if _is_truthy(os.getenv("ARCHSIM_LLM_DISABLED")):
-                return None
+        env = {**_read_dotenv_file(dotenv_path), **os.environ} if load_dotenv else dict(os.environ)
+        if _is_truthy(env.get("ARCHSIM_LLM_DISABLED")):
+            return None
 
-        custom_base = os.getenv("ARCHSIM_LLM_BASE_URL")
-        custom_key = os.getenv("ARCHSIM_LLM_API_KEY")
-        custom_model = os.getenv("ARCHSIM_LLM_MODEL")
-        openai_key = os.getenv("OPENAI_API_KEY")
-        gemini_key = os.getenv("GEMINI_API_KEY")
+        custom_base = env.get("ARCHSIM_LLM_BASE_URL")
+        custom_key = env.get("ARCHSIM_LLM_API_KEY")
+        custom_model = env.get("ARCHSIM_LLM_MODEL")
+        openai_key = env.get("OPENAI_API_KEY")
+        gemini_key = env.get("GEMINI_API_KEY")
 
-        timeout_raw = os.getenv("ARCHSIM_LLM_TIMEOUT")
+        timeout_raw = env.get("ARCHSIM_LLM_TIMEOUT")
         timeout = 30.0
         if timeout_raw:
             try:
@@ -85,7 +86,7 @@ class LLMConfig(BaseModel):
             except ValueError as exc:
                 raise LLMError(f"Invalid ARCHSIM_LLM_TIMEOUT '{timeout_raw}': must be a number.") from exc
 
-        max_tokens_raw = os.getenv("ARCHSIM_LLM_MAX_TOKENS")
+        max_tokens_raw = env.get("ARCHSIM_LLM_MAX_TOKENS")
         max_tokens: Optional[int] = None
         if max_tokens_raw:
             try:
