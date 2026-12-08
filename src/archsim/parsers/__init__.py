@@ -7,6 +7,7 @@ from typing import Literal
 
 import yaml
 
+from archsim.llm import LLMClient
 from archsim.models import ArchitectureSpec
 from archsim.parsers.kubernetes import parse_kubernetes_text
 from archsim.parsers.natural_language import parse_natural_language
@@ -48,6 +49,7 @@ def parse_architecture_text(
     fmt: InputFormat = "auto",
     name: str | None = None,
     filename: str | None = None,
+    llm_client: LLMClient | None = None,
 ) -> ArchitectureSpec:
     resolved = detect_format(text, filename=filename) if fmt == "auto" else fmt
     if resolved == "topology":
@@ -57,7 +59,11 @@ def parse_architecture_text(
     elif resolved == "kubernetes":
         spec = parse_kubernetes_text(text, name=name or (Path(filename).stem if filename else "Kubernetes Infra"))
     elif resolved == "natural_language":
-        spec = parse_natural_language(text, name=name or "Natural Language Architecture")
+        spec = parse_natural_language(
+            text,
+            name=name or "Natural Language Architecture",
+            llm_client=llm_client,
+        )
     else:
         raise ValueError(f"Unsupported input format: {resolved}")
 
@@ -66,7 +72,11 @@ def parse_architecture_text(
     return spec
 
 
-def parse_architecture_path(path: str | Path, fmt: InputFormat = "auto") -> ArchitectureSpec:
+def parse_architecture_path(
+    path: str | Path,
+    fmt: InputFormat = "auto",
+    llm_client: LLMClient | None = None,
+) -> ArchitectureSpec:
     p = Path(path)
     if p.is_dir():
         # Merge all .tf files in a directory if Terraform directory is provided
@@ -77,8 +87,8 @@ def parse_architecture_path(path: str | Path, fmt: InputFormat = "auto") -> Arch
         yaml_files = sorted(list(p.glob("*.yaml")) + list(p.glob("*.yml")))
         if yaml_files:
             combined = "\n---\n".join(f.read_text(encoding="utf-8") for f in yaml_files)
-            return parse_architecture_text(combined, fmt=fmt, name=p.name)
+            return parse_architecture_text(combined, fmt=fmt, name=p.name, llm_client=llm_client)
         raise FileNotFoundError(f"No .tf or .yaml/.yml files found in directory: {p}")
 
     text = p.read_text(encoding="utf-8")
-    return parse_architecture_text(text, fmt=fmt, name=None, filename=p.name)
+    return parse_architecture_text(text, fmt=fmt, name=None, filename=p.name, llm_client=llm_client)

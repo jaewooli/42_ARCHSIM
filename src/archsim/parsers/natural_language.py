@@ -4,10 +4,20 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from typing import Any
 
 from archsim.catalog import ASSET_CATALOG
-from archsim.models import ArchitectureSpec, AssetType, InfraComponent, InfraEdge
+from archsim.llm import LLMClient, LLMConfig, LLMError, OpenAICompatibleLLMClient
+from archsim.models import (
+    ArchitectureSpec,
+    AssetType,
+    InfraComponent,
+    InfraEdge,
+    LogSourceType,
+    NetworkZone,
+)
 from archsim.parsers.base import enrich_architecture
+from archsim.parsers.topology import _coerce_asset_type, parse_topology_dict
 
 
 @dataclass(frozen=True)
@@ -66,7 +76,7 @@ NL_RULES: tuple[NLPatternRule, ...] = (
         "perimeter_firewall",
         "Network Firewall",
         "paloalto",
-        (r"방화벽", r"\bfirewall\b", r"\bfw\b", r"palo\s*alto", r"fortigate", r"방화벽"),
+        (r"(?<!웹\s)(?<!웹)방화벽", r"\bfirewall\b", r"\bfw\b", r"palo\s*alto", r"fortigate"),
         {"palo": "paloalto", "forti": "fortigate", "cisco": "cisco_ftd"},
     ),
     NLPatternRule(
@@ -261,13 +271,116 @@ NL_RULES: tuple[NLPatternRule, ...] = (
 )
 
 
-def parse_natural_language(text: str, name: str = "Natural Language Architecture") -> ArchitectureSpec:
+def build_nl_architecture_system_prompt() -> str:
+    """Build the system prompt instructing an LLM to emit canonical ArchitectureSpec JSON."""
+    asset_types = ", ".join(t.value for t in AssetType)
+    zones = ", ".join(z.value for z in NetworkZone)
+    return (
+        "You are an infrastructure security architecture parser for archsim.\n"
+        "Convert the user's natural language infrastructure description into a single JSON object "
+        "matching this exact schema:\n"
+        "{\n"
+        '  "name": string,\n'
+        '  "description": string,\n'
+        '  "environments": [string],\n'
+        '  "components": [\n'
+        "    {\n"
+        '      "id": string,\n'
+        '      "name": string,\n'
+        f'      "type": one of [{asset_types}],\n'
+        f'      "zone": one of [{zones}],\n'
+        '      "vendor": string,\n'
+        '      "exposure": "public" | "internal" | "restricted",\n'
+        '      "tags": {string: string}\n'
+        "    }\n"
+        "  ],\n"
+        '  "edges": [\n'
+        "    {\n"
+        '      "source": string,\n'
+        '      "target": string,\n'
+        '      "protocol": string,\n'
+        '      "description": string\n'
+        "    }\n"
+        "  ]\n"
+        "}\n\n"
+        "Rules:\n"
+        "1. Respect negations and exclusions: do NOT include components described as missing, "
+        "not deployed, planned for later, or disabled.\n"
+        "2. Capture multiple instances and distinct environments accurately with unique component IDs "
+        "and appropriate tags (e.g. {\"env\": \"prod\"}).\n"
+        "3. Every edge's source and target MUST reference an id present in components.\n"
+        "4. Return ONLY valid JSON with no markdown or extra commentary."
+    )
+
+
+def parse_natural_language_with_llm(
+    text: str,
+    llm_client: LLMClient,
+    name: str | None = None,
+) -> ArchitectureSpec:
+    """Parse natural language architecture description using an LLM structured JSON output."""
+    raw = llm_client.complete_json(build_nl_architecture_system_prompt(), text)
+    raw_components = raw.get("components")
+    if not isinstance(raw_components, list):
+        raise LLMError("LLM response missing 'components' list.")
+
+    sanitize_warnings: list[str] = []
+    valid_components: list[dict[str, Any]] = []
+    for idx, item in enumerate(raw_components, start=1):
+        if not isinstance(item, dict) or not item.get("type"):
+            sanitize_warnings.append(f"Skipped invalid LLM component #{idx}: missing 'type'.")
+            continue
+        raw_type = str(item["type"])
+        try:
+            coerced_type = _coerce_asset_type(raw_type)
+        except ValueError:
+            sanitize_warnings.append(f"Skipped unrecognized LLM component type: '{raw_type}'.")
+            continue
+
+        cleaned = dict(item)
+        cleaned["type"] = coerced_type.value
+
+        if cleaned.get("zone") is not None:
+            try:
+                cleaned["zone"] = NetworkZone(str(cleaned["zone"]).strip().lower()).value
+            except ValueError:
+                sanitize_warnings.append(f"Normalized invalid zone '{cleaned['zone']}' to catalog default.")
+                cleaned["zone"] = None
+
+        if cleaned.get("exposure") not in (None, "public", "internal", "restricted"):
+            sanitize_warnings.append(f"Normalized invalid exposure '{cleaned['exposure']}' to catalog default.")
+            cleaned["exposure"] = None
+
+        if isinstance(cleaned.get("log_sources"), list):
+            valid_ls: list[str] = []
+            for ls in cleaned["log_sources"]:
+                try:
+                    valid_ls.append(LogSourceType(str(ls).strip().lower()).value)
+                except ValueError:
+                    sanitize_warnings.append(f"Ignored unrecognized log_source '{ls}'.")
+            cleaned["log_sources"] = valid_ls
+
+        valid_components.append(cleaned)
+
+    if not valid_components:
+        raise LLMError("LLM response contained no valid infrastructure components.")
+
+    sanitized = dict(raw)
+    sanitized["components"] = valid_components
+    spec = parse_topology_dict(sanitized, source_format="natural_language_llm")
+    spec.warnings.extend(sanitize_warnings)
+    if name and not raw.get("name"):
+        spec.name = name
+    return spec
+
+
+def _parse_natural_language_rules(text: str, name: str = "Natural Language Architecture") -> ArchitectureSpec:
+    """Offline deterministic rule-based natural language fallback parser."""
     lowered = text.lower()
     components: list[InfraComponent] = []
-    matched_types: set[AssetType] = set()
 
     for rule in NL_RULES:
-        if any(re.search(pat, lowered) for pat in rule.patterns):
+        if any(re.search(pat, lowered, re.ASCII) for pat in rule.patterns):
             vendor = rule.default_vendor
             for hint_key, hint_vendor in rule.vendor_hints.items():
                 if hint_key in lowered:
@@ -284,7 +397,6 @@ def parse_natural_language(text: str, name: str = "Natural Language Architecture
                     exposure=meta.default_exposure,
                 )
             )
-            matched_types.add(rule.asset_type)
 
     # Infer logical edges across architectural tiers
     edges: list[InfraEdge] = []
@@ -325,3 +437,29 @@ def parse_natural_language(text: str, name: str = "Natural Language Architecture
         warnings=warnings,
     )
     return enrich_architecture(spec)
+
+
+def parse_natural_language(
+    text: str,
+    name: str = "Natural Language Architecture",
+    llm_client: LLMClient | None = None,
+    allow_fallback: bool = True,
+) -> ArchitectureSpec:
+    """Parse natural language architecture using LLM first, falling back to rules when offline/unconfigured."""
+    client = llm_client
+    if client is None:
+        cfg = LLMConfig.from_env()
+        if cfg is not None:
+            client = OpenAICompatibleLLMClient(cfg)
+
+    if client is not None:
+        try:
+            return parse_natural_language_with_llm(text, client, name=name)
+        except (LLMError, ValueError) as exc:
+            if not allow_fallback:
+                raise
+            spec = _parse_natural_language_rules(text, name=name)
+            spec.warnings.append(f"LLM parsing failed ({exc}); fell back to rule-based NL parser.")
+            return spec
+
+    return _parse_natural_language_rules(text, name=name)

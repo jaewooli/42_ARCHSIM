@@ -56,7 +56,10 @@ def _resolve_spec(req: PredictRequest | SimulateRequest) -> ArchitectureSpec:
     if req.architecture is not None:
         return req.architecture
     if req.content:
-        return parse_architecture_text(req.content, fmt=req.format)
+        try:
+            return parse_architecture_text(req.content, fmt=req.format)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
     raise HTTPException(status_code=400, detail="Provide either 'content' or 'architecture'.")
 
 
@@ -106,7 +109,10 @@ def api_parse(req: ParseRequest) -> ArchitectureSpec:
 @app.post("/api/v1/predict")
 def api_predict(req: PredictRequest) -> dict[str, Any]:
     spec = _resolve_spec(req)
-    result = predict_actors(spec, req.scale)
+    try:
+        result = predict_actors(spec, req.scale)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     payload = result.model_dump(mode="json")
     if not req.include_actors:
         payload["actors"] = []
@@ -119,7 +125,10 @@ def api_predict(req: PredictRequest) -> dict[str, Any]:
 @app.post("/api/v1/simulate")
 def api_simulate(req: SimulateRequest) -> dict[str, Any]:
     spec = _resolve_spec(req)
-    sim = simulate_telemetry(spec, req.scale)
+    try:
+        sim = simulate_telemetry(spec, req.scale)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     events_slice = sim.events[: req.max_events_returned]
 
     response: dict[str, Any] = {

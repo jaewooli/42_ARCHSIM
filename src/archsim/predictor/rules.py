@@ -222,11 +222,13 @@ def _apportion_counts(weights: dict[ActorCategory, float], total: int) -> dict[A
 def select_attack_scenarios(spec: ArchitectureSpec, scale: ScaleConfig) -> list[AttackScenarioSpec]:
     present_types = {c.type for c in spec.components}
     if scale.attack_scenarios:
-        selected: list[AttackScenarioSpec] = []
-        for sc_id in scale.attack_scenarios:
-            if sc_id in ATTACK_SCENARIOS:
-                selected.append(ATTACK_SCENARIOS[sc_id])
-        return selected
+        unknown = [sc_id for sc_id in scale.attack_scenarios if sc_id not in ATTACK_SCENARIOS]
+        if unknown:
+            raise ValueError(
+                f"Unknown attack scenario(s): {', '.join(unknown)}. "
+                f"Available: {', '.join(sorted(ATTACK_SCENARIOS))}"
+            )
+        return [ATTACK_SCENARIOS[sc_id] for sc_id in scale.attack_scenarios]
 
     matched: list[AttackScenarioSpec] = []
     for scenario in ATTACK_SCENARIOS.values():
@@ -242,6 +244,7 @@ def predict_cohorts(spec: ArchitectureSpec, scale: ScaleConfig) -> list[ActorCoh
         by_type.setdefault(comp.type, []).append(comp.id)
 
     # 1. Match baseline cohorts
+    rule_by_category = {rule.category: rule for rule in BASELINE_RULES}
     matched_baseline: dict[ActorCategory, tuple[BaselineCohortRule, list[str]]] = {}
     for rule in BASELINE_RULES:
         triggers: list[str] = []
@@ -249,6 +252,11 @@ def predict_cohorts(spec: ArchitectureSpec, scale: ScaleConfig) -> list[ActorCoh
             triggers.extend(by_type.get(asset, []))
         if triggers:
             matched_baseline[rule.category] = (rule, triggers)
+
+    # Ensure explicit overrides for baseline categories not auto-matched are still materialized
+    for cat, override_count in scale.category_overrides.items():
+        if override_count > 0 and cat in rule_by_category and cat not in matched_baseline:
+            matched_baseline[cat] = (rule_by_category[cat], ["explicit_override"])
 
     # Fallback if architecture was very minimal/empty
     if not matched_baseline:
@@ -270,36 +278,44 @@ def predict_cohorts(spec: ArchitectureSpec, scale: ScaleConfig) -> list[ActorCoh
                         threat_by_category[cat] = sc
                         break
 
-    # 3. Determine total scale
+    # 3. Determine total scale with exact total_actors conservation
     base_total = scale.total_actors if scale.total_actors is not None else SCALE_PRESET_TOTALS[scale.preset]
     scaled_total = max(1, int(round(base_total * scale.scale_multiplier)))
 
-    # Separate fixed overrides from proportional pools
     overrides = dict(scale.category_overrides)
-    threat_budget = int(round(scaled_total * scale.threat_ratio)) if threat_by_category else 0
-    if threat_by_category and scale.threat_ratio > 0:
-        threat_budget = max(len(threat_by_category), threat_budget)
-    baseline_budget = max(1, scaled_total - threat_budget)
+    fixed_baseline = sum(v for k, v in overrides.items() if k in matched_baseline)
+    fixed_threat = sum(v for k, v in overrides.items() if k in threat_by_category)
+    dynamic_total = max(0, scaled_total - fixed_baseline - fixed_threat)
 
     baseline_weights = {
         cat: rule.base_weight
         for cat, (rule, _) in matched_baseline.items()
         if cat not in overrides
     }
-    remaining_baseline = max(
-        0,
-        baseline_budget - sum(v for k, v in overrides.items() if k in matched_baseline),
-    )
+    threat_weights = {
+        cat: 1.0
+        for cat in threat_by_category
+        if cat not in overrides
+    }
+
+    if threat_weights and scale.threat_ratio > 0 and dynamic_total > 0:
+        target_threat_total = int(round(scaled_total * scale.threat_ratio))
+        remaining_threat = max(0, target_threat_total - fixed_threat)
+        if remaining_threat == 0 and fixed_threat == 0:
+            remaining_threat = 1
+        reserve_for_baseline = 1 if (baseline_weights and fixed_baseline == 0 and dynamic_total > 1) else 0
+        max_threat = dynamic_total - reserve_for_baseline
+        remaining_threat = min(remaining_threat, max_threat)
+    else:
+        remaining_threat = 0
+
+    remaining_baseline = max(0, dynamic_total - remaining_threat) if baseline_weights else 0
+
     baseline_counts = _apportion_counts(baseline_weights, remaining_baseline)
     for cat in matched_baseline:
         if cat in overrides:
             baseline_counts[cat] = overrides[cat]
 
-    threat_weights = {cat: 1.0 for cat in threat_by_category if cat not in overrides}
-    remaining_threat = max(
-        0,
-        threat_budget - sum(v for k, v in overrides.items() if k in threat_by_category),
-    )
     threat_counts = _apportion_counts(threat_weights, remaining_threat)
     for cat in threat_by_category:
         if cat in overrides:

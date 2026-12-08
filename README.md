@@ -11,18 +11,44 @@ Given an infrastructure architecture (YAML/JSON topology, Terraform `.tf`, Kuber
 
 ## Quick Start
 
-```powershell
+### Linux / macOS
+
+```bash
 # 1. Inspect parsed infrastructure and detected log sources
-.\.venv\Scripts\archsim.exe parse examples\enterprise_saas.yaml
-.\.venv\Scripts\archsim.exe parse examples\aws_infra.tf
-.\.venv\Scripts\archsim.exe parse examples\korean_nl.txt
+.venv/bin/archsim parse examples/enterprise_saas.yaml
+.venv/bin/archsim parse examples/aws_infra.tf
+.venv/bin/archsim parse examples/korean_nl.txt
 
 # 2. Predict mock security actors at desired scale
-.\.venv\Scripts\archsim.exe predict examples\enterprise_saas.yaml --scale medium --threat-ratio 0.05 --override internal_employee=300
+.venv/bin/archsim predict examples/enterprise_saas.yaml --scale medium --threat-ratio 0.05 --override internal_employee=300
 
 # 3. Generate full synthetic security telemetry dataset (OCSF / NDJSON / Syslog / CEF)
-.\.venv\Scripts\archsim.exe generate examples\enterprise_saas.yaml --scale small --duration 60 --format ocsf --out .\output_ocsf
+.venv/bin/archsim generate examples/enterprise_saas.yaml --scale small --duration 60 --format ocsf --out ./output_ocsf
 
 # 4. Run REST API server (OpenAPI docs at http://127.0.0.1:8000/docs)
-.\.venv\Scripts\archsim.exe serve --port 8000
+.venv/bin/archsim serve --port 8000
 ```
+
+> **Windows (PowerShell)**: Replace `.venv/bin/archsim` with `.\.venv\Scripts\archsim.exe` and `/` with `\`.
+
+## LLM Configuration (OpenAI-Compatible)
+
+Natural language architecture inputs automatically use an OpenAI-compatible LLM when configured, and cleanly fall back to the deterministic offline rule parser when no API key is set (or when `ARCHSIM_LLM_DISABLED=1`).
+
+```bash
+# Generic OpenAI-compatible provider (OpenAI, Gemini OpenAI-compat, Ollama, vLLM, LiteLLM)
+export ARCHSIM_LLM_API_KEY="your-api-key"
+export ARCHSIM_LLM_BASE_URL="https://generativelanguage.googleapis.com/v1beta/openai"
+export ARCHSIM_LLM_MODEL="gemini-2.5-flash"
+
+# Or standard provider keys (auto-detected)
+export OPENAI_API_KEY="sk-..."      # defaults to gpt-4o-mini
+export GEMINI_API_KEY="AIza..."     # defaults to gemini-2.5-flash
+
+# Force offline deterministic rule fallback
+export ARCHSIM_LLM_DISABLED=1
+```
+
+## Project Roadmap & WBS
+
+See [docs/WBS.md](docs/WBS.md) for the current milestone schedule and engineering backlog.

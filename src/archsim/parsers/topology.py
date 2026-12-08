@@ -74,7 +74,10 @@ def parse_topology_dict(data: dict[str, Any], source_format: str = "topology_yam
     environments = data.get("environments") or ["production"]
 
     components: list[InfraComponent] = []
+    warnings: list[str] = []
     for idx, item in enumerate(data.get("components", []), start=1):
+        if not isinstance(item, dict) or "type" not in item:
+            raise ValueError(f"Component #{idx} must be a mapping containing a 'type' field.")
         asset_type = _coerce_asset_type(str(item["type"]))
         meta = ASSET_CATALOG[asset_type]
         raw_zone = item.get("zone")
@@ -94,12 +97,26 @@ def parse_topology_dict(data: dict[str, Any], source_format: str = "topology_yam
         )
         components.append(comp)
 
+    valid_ids = {c.id for c in components}
     edges: list[InfraEdge] = []
-    for edge in data.get("edges", []) or data.get("connections", []):
+    for idx, edge in enumerate(data.get("edges", []) or data.get("connections", []), start=1):
+        if not isinstance(edge, dict):
+            warnings.append(f"Skipped invalid edge #{idx}: expected mapping.")
+            continue
+        raw_src = edge.get("source") or edge.get("from")
+        raw_dst = edge.get("target") or edge.get("to")
+        if not raw_src or not raw_dst:
+            warnings.append(f"Skipped edge #{idx}: missing 'source'/'from' or 'target'/'to'.")
+            continue
+        src = str(raw_src)
+        dst = str(raw_dst)
+        if src not in valid_ids or dst not in valid_ids:
+            warnings.append(f"Skipped dangling edge '{src}' -> '{dst}': unknown component ID.")
+            continue
         edges.append(
             InfraEdge(
-                source=str(edge.get("source") or edge.get("from")),
-                target=str(edge.get("target") or edge.get("to")),
+                source=src,
+                target=dst,
                 protocol=str(edge.get("protocol") or "https"),
                 description=str(edge.get("description") or ""),
             )
@@ -112,6 +129,7 @@ def parse_topology_dict(data: dict[str, Any], source_format: str = "topology_yam
         components=components,
         edges=edges,
         environments=list(environments),
+        warnings=warnings,
     )
     return enrich_architecture(spec)
 
