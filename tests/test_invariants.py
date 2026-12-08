@@ -161,3 +161,91 @@ def test_short_one_minute_window_clamps_all_events_within_bounds():
     )
     assert sim.summary.malicious_events > 0
     assert all(start <= e.timestamp <= end for e in sim.events)
+
+
+def test_customer_session_never_checks_out_before_login():
+    spec = parse_architecture_text(
+        "components:\n"
+        "  - id: waf\n    type: waf\n"
+        "  - id: idp\n    type: idp_sso\n"
+        "  - id: app\n    type: web_app\n",
+        fmt="topology",
+    )
+    sim = simulate_telemetry(
+        spec,
+        ScaleConfig(
+            preset=ScalePreset.CUSTOM,
+            total_actors=50,
+            threat_ratio=0.0,
+            category_overrides={ActorCategory.EXTERNAL_CUSTOMER: 50},
+            events_per_actor=6.0,
+            seed=88,
+        ),
+    )
+    sessions: dict[str, list] = {}
+    for ev in sim.events:
+        if ev.correlation_id and ev.correlation_id.startswith("sess-"):
+            sessions.setdefault(ev.correlation_id, []).append(ev)
+
+    assert len(sessions) > 0
+    for evs in sessions.values():
+        evs.sort(key=lambda e: e.details["session_step"])
+        seen_login = False
+        for ev in evs:
+            if ev.log_source == LogSourceType.IDP_AUTH and ev.outcome == "success":
+                seen_login = True
+            elif ev.log_source in (LogSourceType.WAF, LogSourceType.HTTP_ACCESS) and not seen_login:
+                assert ev.details.get("uri_path") != "/api/v1/orders"
+
+
+def test_iam_audit_only_emits_identity_operations():
+    spec = parse_architecture_text(
+        "components:\n"
+        "  - id: iam\n    type: iam\n"
+        "  - id: k8s\n    type: kubernetes\n",
+        fmt="topology",
+    )
+    sim = simulate_telemetry(
+        spec,
+        ScaleConfig(
+            preset=ScalePreset.CUSTOM,
+            total_actors=30,
+            threat_ratio=0.0,
+            category_overrides={ActorCategory.PRIVILEGED_ADMIN: 30},
+            events_per_actor=8.0,
+            seed=91,
+        ),
+    )
+    iam_events = [e for e in sim.events if e.log_source == LogSourceType.IAM_AUDIT]
+    assert len(iam_events) > 0
+    for ev in iam_events:
+        assert ev.details["api_operation"] not in (
+            "ec2:DescribeInstances",
+            "s3:GetObject",
+            "ecr:GetAuthorizationToken",
+            "kms:Decrypt",
+        )
+
+
+def test_event_ids_unique_in_short_burst_simulation():
+    spec = parse_architecture_text(
+        "components:\n"
+        "  - id: k8s\n    type: kubernetes\n"
+        "  - id: cicd\n    type: cicd\n"
+        "  - id: db\n    type: database\n",
+        fmt="topology",
+    )
+    sim = simulate_telemetry(
+        spec,
+        ScaleConfig(
+            preset=ScalePreset.CUSTOM,
+            total_actors=20,
+            threat_ratio=0.0,
+            category_overrides={ActorCategory.CICD_AUTOMATION: 20},
+            duration_minutes=1,
+            events_per_actor=12.0,
+            seed=33,
+        ),
+    )
+    ids = [e.event_id for e in sim.events]
+    assert len(set(ids)) == len(ids)

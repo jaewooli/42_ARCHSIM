@@ -95,6 +95,13 @@ BENIGN_CLOUD_OPS = (
     ("ecr:GetAuthorizationToken", "arn:aws:ecr:ap-northeast-2:123456789012:repository/backend"),
 )
 
+BENIGN_IAM_OPS = (
+    ("sts:AssumeRole", "arn:aws:iam::123456789012:role/AppReadOnly"),
+    ("iam:GetRole", "arn:aws:iam::123456789012:role/PlatformEngineer"),
+    ("iam:ListAccessKeys", "arn:aws:iam::123456789012:user/ci-deployer"),
+    ("secretsmanager:GetSecretValue", "arn:aws:secretsmanager:ap-northeast-2:123456789012:secret:app/config"),
+)
+
 ACTION_TO_LOG_SOURCES: dict[str, tuple[LogSourceType, ...]] = {
     "sso_login": (LogSourceType.IDP_AUTH,),
     "login": (LogSourceType.IDP_AUTH,),
@@ -173,7 +180,9 @@ def generate_baseline_event(
     else:
         target_comp, vendor, dst_comp, resolved_ip = topo.resolve_target(source, actor, rng)
 
-    event_id = hashlib.sha256(f"{actor.actor_id}:{source.value}:{ts.isoformat()}:{seq}".encode()).hexdigest()[:20]
+    event_id = hashlib.sha256(
+        f"{actor.actor_id}:{source.value}:{ts.isoformat()}:{seq}:{correlation_id or ''}".encode()
+    ).hexdigest()[:20]
     hostname = actor.endpoint.hostname if actor.endpoint else None
     edr_aid = actor.endpoint.edr_agent_id if actor.endpoint else None
 
@@ -337,7 +346,24 @@ def generate_baseline_event(
             "user_agent": actor.user_agent or "kube-controller-manager/v1.30",
         }
 
-    elif source in (LogSourceType.CLOUD_AUDIT, LogSourceType.IAM_AUDIT):
+    elif source == LogSourceType.IAM_AUDIT:
+        typical = set(actor.behavior.typical_actions)
+        if "iam_assume_role" in typical and rng.random() < 0.5:
+            api_call, resource_arn = ("sts:AssumeRole", "arn:aws:iam::123456789012:role/AdminRole")
+        elif "secret_read" in typical and rng.random() < 0.5:
+            api_call, resource_arn = ("secretsmanager:GetSecretValue", "arn:aws:secretsmanager:ap-northeast-2:123456789012:secret:ci/deploy")
+        else:
+            api_call, resource_arn = rng.choice(BENIGN_IAM_OPS)
+        event_type = "iam_audit"
+        action = api_call
+        details = {
+            "api_operation": api_call,
+            "resource_arn": resource_arn,
+            "region": "ap-northeast-2",
+            "mfa_authenticated": actor.behavior.privilege_level == "admin",
+        }
+
+    elif source == LogSourceType.CLOUD_AUDIT:
         typical = set(actor.behavior.typical_actions)
         if "cspm_describe" in typical and rng.random() < 0.5:
             api_call, resource_arn = ("ec2:DescribeInstances", "arn:aws:ec2:ap-northeast-2:123456789012:instance/*")

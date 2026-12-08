@@ -98,6 +98,7 @@ def generate_baseline_session(
 
     plan: list[tuple[LogSourceType, str]] = []
     injected_idp_retry = False
+    seen_idp = False
     for src in eligible:
         if (
             src == LogSourceType.IDP_AUTH
@@ -107,7 +108,19 @@ def generate_baseline_session(
         ):
             plan.append((src, "idp_fail"))
             injected_idp_retry = True
-        mode = "vpn_connect" if src == LogSourceType.VPN_AUTH else ("idp_ok" if src == LogSourceType.IDP_AUTH else "normal")
+        if src == LogSourceType.VPN_AUTH:
+            mode = "vpn_connect"
+        elif src == LogSourceType.IDP_AUTH:
+            mode = "idp_ok"
+            seen_idp = True
+        elif (
+            session_name == "customer_web_session"
+            and not seen_idp
+            and src in (LogSourceType.WAF, LogSourceType.HTTP_ACCESS)
+        ):
+            mode = "pre_login_waf"
+        else:
+            mode = "normal"
         plan.append((src, mode))
 
     plan = plan[:max_steps]
@@ -140,6 +153,11 @@ def generate_baseline_session(
             ev.details["failure_reason"] = None
         elif mode == "vpn_connect":
             ev.action = "vpn_connect"
+        elif mode == "pre_login_waf":
+            ev.action = "allow" if src == LogSourceType.WAF else "get"
+            ev.details["http_method"] = "GET"
+            ev.details["uri_path"] = "/login"
+            ev.details["status_code"] = 200
 
         ev.details["session_type"] = session_name
         ev.details["session_step"] = step_idx

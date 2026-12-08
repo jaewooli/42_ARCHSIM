@@ -44,8 +44,9 @@ def _sample_timestamp(
 
     if burst_anchor_offset is not None:
         jitter = min(300, max(30, window_sec // 10))
-        lo = max(0, burst_anchor_offset - jitter)
-        hi = min(window_sec, burst_anchor_offset + jitter)
+        clamped_anchor = min(window_sec, max(0, burst_anchor_offset))
+        lo = max(0, clamped_anchor - jitter)
+        hi = min(window_sec, clamped_anchor + jitter)
         return start_dt + timedelta(seconds=rng.randint(lo, hi))
 
     if active_hours_utc == (0, 23) and not prefer_off_hours:
