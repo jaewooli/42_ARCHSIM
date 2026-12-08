@@ -14,6 +14,13 @@ SEVERITY_TO_OCSF: dict[Severity, tuple[int, str]] = {
     Severity.CRITICAL: (5, "Critical"),
 }
 
+STATUS_TO_OCSF: dict[str, int] = {
+    "success": 1,
+    "failure": 2,
+    "blocked": 2,
+    "alert": 99,
+}
+
 SOURCE_TO_OCSF_CLASS: dict[LogSourceType, tuple[int, str, int, str]] = {
     LogSourceType.EDR_PROCESS: (1007, "Process Activity", 1, "System Activity"),
     LogSourceType.EDR_FILE: (1001, "File System Activity", 1, "System Activity"),
@@ -36,23 +43,80 @@ SOURCE_TO_OCSF_CLASS: dict[LogSourceType, tuple[int, str, int, str]] = {
 }
 
 
+def _compact(mapping: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in mapping.items() if v is not None}
+
+
+def _resolve_activity(class_uid: int, event: SecurityEvent) -> tuple[int, str]:
+    action_lower = event.action.lower()
+    if class_uid == 1007:  # Process Activity
+        if action_lower == "process_start":
+            return 1, "Launch"
+        if action_lower == "process_access":
+            return 2, "Open"
+        return 99, "Other"
+    if class_uid == 1001:  # File System Activity
+        if action_lower == "file_read":
+            return 2, "Read"
+        if action_lower == "file_write":
+            return 3, "Update"
+        return 99, "Other"
+    if class_uid == 4001:  # Network Activity
+        if action_lower == "block":
+            return 5, "Refuse"
+        return 1, "Open"
+    if class_uid == 4002:  # HTTP Activity
+        method = str(event.details.get("http_method") or action_lower).upper()
+        http_map = {"GET": (3, "Get"), "POST": (5, "Post"), "PUT": (6, "Put"), "DELETE": (7, "Delete")}
+        return http_map.get(method, (99, "Other"))
+    if class_uid == 4003:  # DNS Activity
+        return 1, "Query"
+    if class_uid == 4009:  # Email Activity
+        return 2, "Receive"
+    if class_uid == 3002:  # Authentication
+        if action_lower == "vpn_disconnect":
+            return 2, "Logoff"
+        return 1, "Logon"
+    if class_uid == 3001:  # Account Change
+        if "attachpolicy" in action_lower or "attachuserpolicy" in action_lower:
+            return 3, "Attach Policy"
+        return 99, "Other"
+    if class_uid == 6003:  # API Activity
+        if action_lower.startswith(("create", "insert", "put")):
+            return 1, "Create"
+        if action_lower.startswith(("select", "get", "list", "watch", "describe")):
+            return 2, "Read"
+        if action_lower.startswith(("update", "patch", "analyze")):
+            return 3, "Update"
+        if action_lower.startswith("delete"):
+            return 4, "Delete"
+        return 99, "Other"
+    return 99, "Other"
+
+
 def to_ocsf_record(event: SecurityEvent, strip_labels: bool = False) -> dict[str, Any]:
     class_uid, class_name, cat_uid, cat_name = SOURCE_TO_OCSF_CLASS.get(
         event.log_source, (6003, "API Activity", 6, "Application Activity")
     )
     sev_id, sev_label = SEVERITY_TO_OCSF[event.severity]
+    activity_id, activity_label = _resolve_activity(class_uid, event)
+    type_uid = class_uid * 100 + activity_id
 
     record: dict[str, Any] = {
         "class_uid": class_uid,
         "class_name": class_name,
         "category_uid": cat_uid,
         "category_name": cat_name,
+        "activity_id": activity_id,
+        "activity_name": activity_label,
+        "type_uid": type_uid,
+        "type_name": f"{class_name}: {activity_label}",
         "severity_id": sev_id,
         "severity": sev_label,
         "time": int(event.timestamp.timestamp() * 1000),
         "time_dt": event.timestamp.isoformat(),
+        "status_id": STATUS_TO_OCSF.get(event.outcome, 0),
         "status": event.outcome,
-        "activity_name": event.action,
         "metadata": {
             "version": "1.1.0",
             "uid": event.event_id,
@@ -70,24 +134,31 @@ def to_ocsf_record(event: SecurityEvent, strip_labels: bool = False) -> dict[str
                 "type": event.actor_category.value,
             }
         },
-        "src_endpoint": {
+        "src_endpoint": _compact({
             "ip": event.src_ip,
             "hostname": event.hostname,
-        },
-        "dst_endpoint": {
+        }),
+        "dst_endpoint": _compact({
             "ip": event.dst_ip,
             "hostname": event.details.get("dst_fqdn"),
             "svc_name": event.dst_component,
-        },
+        }),
         "unmapped": event.details,
     }
 
-    if event.hostname or event.edr_agent_id:
-        record["device"] = {
+    os_type = event.details.get("os_type")
+    os_version = event.details.get("os_version")
+    mac_addr = event.details.get("mac_address")
+    if event.hostname or event.edr_agent_id or mac_addr or os_type:
+        device_obj: dict[str, Any] = _compact({
             "hostname": event.hostname,
             "uid": event.edr_agent_id,
             "ip": event.src_ip,
-        }
+            "mac": mac_addr,
+        })
+        if os_type or os_version:
+            device_obj["os"] = _compact({"name": os_type, "version": os_version})
+        record["device"] = device_obj
 
     if event.log_source == LogSourceType.EDR_PROCESS:
         record["process"] = {
@@ -99,6 +170,23 @@ def to_ocsf_record(event: SecurityEvent, strip_labels: bool = False) -> dict[str
                 "pid": event.details.get("ppid"),
             },
         }
+    elif event.log_source == LogSourceType.EDR_FILE:
+        record["file"] = _compact({
+            "path": event.details.get("file_path"),
+            "size": event.details.get("file_size_bytes"),
+        })
+    elif event.log_source in (LogSourceType.EDR_DNS, LogSourceType.DNS_QUERY):
+        record["query"] = _compact({
+            "hostname": event.details.get("query_name"),
+            "type": event.details.get("query_type"),
+        })
+    elif event.log_source == LogSourceType.EMAIL_SECURITY:
+        recipient = event.details.get("recipient")
+        record["email"] = _compact({
+            "from": event.details.get("sender"),
+            "to": [recipient] if recipient else None,
+            "subject": event.details.get("subject"),
+        })
     elif event.log_source in (LogSourceType.HTTP_ACCESS, LogSourceType.WAF):
         record["http_request"] = {
             "http_method": event.details.get("http_method"),
