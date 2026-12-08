@@ -443,23 +443,29 @@ def parse_natural_language(
     text: str,
     name: str = "Natural Language Architecture",
     llm_client: LLMClient | None = None,
+    use_llm: bool = True,
     allow_fallback: bool = True,
 ) -> ArchitectureSpec:
     """Parse natural language architecture using LLM first, falling back to rules when offline/unconfigured."""
+    if not use_llm:
+        return _parse_natural_language_rules(text, name=name)
+
     client = llm_client
     if client is None:
         cfg = LLMConfig.from_env()
         if cfg is not None:
             client = OpenAICompatibleLLMClient(cfg)
 
-    if client is not None:
-        try:
-            return parse_natural_language_with_llm(text, client, name=name)
-        except (LLMError, ValueError) as exc:
-            if not allow_fallback:
-                raise
-            spec = _parse_natural_language_rules(text, name=name)
-            spec.warnings.append(f"LLM parsing failed ({exc}); fell back to rule-based NL parser.")
-            return spec
+    if client is None:
+        if not allow_fallback:
+            raise LLMError("LLM parsing requested in strict mode, but no LLM API key or base URL is configured.")
+        return _parse_natural_language_rules(text, name=name)
 
-    return _parse_natural_language_rules(text, name=name)
+    try:
+        return parse_natural_language_with_llm(text, client, name=name)
+    except (LLMError, ValueError) as exc:
+        if not allow_fallback:
+            raise
+        spec = _parse_natural_language_rules(text, name=name)
+        spec.warnings.append(f"LLM parsing failed ({exc}); fell back to rule-based NL parser.")
+        return spec

@@ -11,6 +11,7 @@ from archsim import __version__
 from archsim.catalog import ACTOR_DISPLAY_NAMES, ASSET_CATALOG, ATTACK_SCENARIOS, SCALE_PRESET_TOTALS
 from archsim.exporters import ExportFormat, export_events
 from archsim.exporters.ocsf import to_ocsf_record
+from archsim.llm import LLMConfig, LLMError
 from archsim.models import ArchitectureSpec, ScaleConfig
 from archsim.parsers import InputFormat, parse_architecture_text
 from archsim.predictor import predict_actors
@@ -31,6 +32,8 @@ class ParseRequest(BaseModel):
     content: str = Field(..., description="YAML topology, Terraform HCL, Kubernetes YAML, or natural language text.")
     format: InputFormat = "auto"
     name: Optional[str] = None
+    use_llm: bool = True
+    strict_llm: bool = False
 
 
 class PredictRequest(BaseModel):
@@ -40,6 +43,8 @@ class PredictRequest(BaseModel):
     scale: ScaleConfig = Field(default_factory=ScaleConfig)
     include_actors: bool = True
     actor_limit: int = Field(default=500, ge=1, le=10000)
+    use_llm: bool = True
+    strict_llm: bool = False
 
 
 class SimulateRequest(BaseModel):
@@ -50,6 +55,8 @@ class SimulateRequest(BaseModel):
     export_format: ExportFormat = "json"
     strip_labels: bool = False
     max_events_returned: int = Field(default=1000, ge=1, le=20000)
+    use_llm: bool = True
+    strict_llm: bool = False
 
 
 def _resolve_spec(req: PredictRequest | SimulateRequest) -> ArchitectureSpec:
@@ -57,15 +64,32 @@ def _resolve_spec(req: PredictRequest | SimulateRequest) -> ArchitectureSpec:
         return req.architecture
     if req.content:
         try:
-            return parse_architecture_text(req.content, fmt=req.format)
+            return parse_architecture_text(
+                req.content,
+                fmt=req.format,
+                use_llm=req.use_llm,
+                allow_fallback=not req.strict_llm,
+            )
+        except LLMError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
     raise HTTPException(status_code=400, detail="Provide either 'content' or 'architecture'.")
 
 
 @app.get("/health")
-def health() -> dict[str, str]:
-    return {"status": "ok", "version": __version__}
+def health() -> dict[str, Any]:
+    try:
+        cfg = LLMConfig.from_env()
+    except LLMError:
+        cfg = None
+    return {
+        "status": "ok",
+        "version": __version__,
+        "llm_enabled": cfg is not None,
+        "llm_model": cfg.model if cfg else None,
+        "llm_base_url": cfg.base_url if cfg else None,
+    }
 
 
 @app.get("/api/v1/catalog")
@@ -101,7 +125,15 @@ def get_catalog() -> dict[str, Any]:
 @app.post("/api/v1/parse", response_model=ArchitectureSpec)
 def api_parse(req: ParseRequest) -> ArchitectureSpec:
     try:
-        return parse_architecture_text(req.content, fmt=req.format, name=req.name)
+        return parse_architecture_text(
+            req.content,
+            fmt=req.format,
+            name=req.name,
+            use_llm=req.use_llm,
+            allow_fallback=not req.strict_llm,
+        )
+    except LLMError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 

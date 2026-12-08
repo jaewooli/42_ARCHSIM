@@ -50,6 +50,8 @@ def parse_architecture_text(
     name: str | None = None,
     filename: str | None = None,
     llm_client: LLMClient | None = None,
+    use_llm: bool = True,
+    allow_fallback: bool = True,
 ) -> ArchitectureSpec:
     resolved = detect_format(text, filename=filename) if fmt == "auto" else fmt
     if resolved == "topology":
@@ -63,6 +65,8 @@ def parse_architecture_text(
             text,
             name=name or "Natural Language Architecture",
             llm_client=llm_client,
+            use_llm=use_llm,
+            allow_fallback=allow_fallback,
         )
     else:
         raise ValueError(f"Unsupported input format: {resolved}")
@@ -76,6 +80,8 @@ def parse_architecture_path(
     path: str | Path,
     fmt: InputFormat = "auto",
     llm_client: LLMClient | None = None,
+    use_llm: bool = True,
+    allow_fallback: bool = True,
 ) -> ArchitectureSpec:
     p = Path(path)
     if p.is_dir():
@@ -87,8 +93,23 @@ def parse_architecture_path(
         yaml_files = sorted(list(p.glob("*.yaml")) + list(p.glob("*.yml")))
         if yaml_files:
             combined = "\n---\n".join(f.read_text(encoding="utf-8") for f in yaml_files)
-            return parse_architecture_text(combined, fmt=fmt, name=p.name, llm_client=llm_client)
+            return parse_architecture_text(
+                combined,
+                fmt=fmt,
+                name=p.name,
+                llm_client=llm_client,
+                use_llm=use_llm,
+                allow_fallback=allow_fallback,
+            )
         raise FileNotFoundError(f"No .tf or .yaml/.yml files found in directory: {p}")
 
     text = p.read_text(encoding="utf-8")
-    return parse_architecture_text(text, fmt=fmt, name=None, filename=p.name, llm_client=llm_client)
+    return parse_architecture_text(
+        text,
+        fmt=fmt,
+        name=None,
+        filename=p.name,
+        llm_client=llm_client,
+        use_llm=use_llm,
+        allow_fallback=allow_fallback,
+    )

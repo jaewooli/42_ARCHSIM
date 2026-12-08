@@ -13,6 +13,7 @@ from rich.table import Table
 
 from archsim.catalog import ATTACK_SCENARIOS, SCALE_PRESET_TOTALS
 from archsim.exporters import ExportFormat, export_events, export_extension
+from archsim.llm import LLMError
 from archsim.models import ActorCategory, ArchitectureSpec, ScaleConfig, ScalePreset
 from archsim.parsers import InputFormat, parse_architecture_path, parse_architecture_text
 from archsim.predictor import predict_actors
@@ -26,15 +27,25 @@ app = typer.Typer(
 console = Console()
 
 
-def _load_spec(source: Optional[str], text: Optional[str], fmt: InputFormat) -> ArchitectureSpec:
-    if text:
-        return parse_architecture_text(text, fmt=fmt)
-    if source:
-        p = Path(source)
-        if p.exists():
-            return parse_architecture_path(p, fmt=fmt)
-        # Treat non-existent source string as inline natural language description
-        return parse_architecture_text(source, fmt=fmt)
+def _load_spec(
+    source: Optional[str],
+    text: Optional[str],
+    fmt: InputFormat,
+    use_llm: bool = True,
+    allow_fallback: bool = True,
+) -> ArchitectureSpec:
+    try:
+        if text:
+            return parse_architecture_text(text, fmt=fmt, use_llm=use_llm, allow_fallback=allow_fallback)
+        if source:
+            p = Path(source)
+            if p.exists():
+                return parse_architecture_path(p, fmt=fmt, use_llm=use_llm, allow_fallback=allow_fallback)
+            # Treat non-existent source string as inline natural language description
+            return parse_architecture_text(source, fmt=fmt, use_llm=use_llm, allow_fallback=allow_fallback)
+    except LLMError as exc:
+        console.print(f"[bold red]LLM Error:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
     raise typer.BadParameter("Provide either a file/directory path or --text.")
 
 
@@ -60,10 +71,12 @@ def cmd_parse(
     source: Optional[str] = typer.Argument(None, help="Path to topology YAML/JSON, .tf file/dir, K8s YAML, or inline text."),
     text: Optional[str] = typer.Option(None, "--text", "-t", help="Inline architecture description."),
     fmt: InputFormat = typer.Option("auto", "--format", "-f", help="auto|topology|terraform|kubernetes|natural_language"),
+    use_llm: bool = typer.Option(True, "--llm/--no-llm", help="Use configured LLM for natural language parsing."),
+    strict_llm: bool = typer.Option(False, "--strict-llm", help="Fail instead of falling back to rule-based parser if LLM fails or is unconfigured."),
     json_out: bool = typer.Option(False, "--json", help="Print normalized ArchitectureSpec as JSON."),
 ) -> None:
     """Parse an infrastructure architecture and inspect components & detected security log sources."""
-    spec = _load_spec(source, text, fmt)
+    spec = _load_spec(source, text, fmt, use_llm=use_llm, allow_fallback=not strict_llm)
     if json_out:
         typer.echo(spec.model_dump_json(indent=2))
         return
@@ -105,11 +118,13 @@ def cmd_predict(
     threat_ratio: float = typer.Option(0.05, "--threat-ratio", help="Fraction of threat/compromised actors (0.0-0.5)."),
     scenario: list[str] = typer.Option([], "--scenario", help="Specific MITRE attack scenario IDs (repeatable)."),
     override: list[str] = typer.Option([], "--override", help="Override category count, e.g. internal_employee=200."),
+    use_llm: bool = typer.Option(True, "--llm/--no-llm", help="Use configured LLM for natural language parsing."),
+    strict_llm: bool = typer.Option(False, "--strict-llm", help="Fail instead of falling back to rule-based parser if LLM fails or is unconfigured."),
     seed: int = typer.Option(42, "--seed", help="Random seed for reproducibility."),
     out: Optional[Path] = typer.Option(None, "--out", "-o", help="Write full PredictionResult JSON to file."),
 ) -> None:
     """Predict security actor cohorts and materialize mock user/endpoint/workload personas."""
-    spec = _load_spec(source, text, fmt)
+    spec = _load_spec(source, text, fmt, use_llm=use_llm, allow_fallback=not strict_llm)
     cfg = ScaleConfig(
         preset=scale,
         total_actors=total_actors,
@@ -160,11 +175,13 @@ def cmd_generate(
     events_per_actor: float = typer.Option(6.0, "--events-per-actor", help="Average baseline events per actor."),
     export_fmt: ExportFormat = typer.Option("ndjson", "--format", "-f", help="json|ndjson|ocsf|syslog|cef"),
     strip_labels: bool = typer.Option(False, "--strip-labels", help="Omit ground-truth malicious/MITRE labels from exported logs."),
+    use_llm: bool = typer.Option(True, "--llm/--no-llm", help="Use configured LLM for natural language parsing."),
+    strict_llm: bool = typer.Option(False, "--strict-llm", help="Fail instead of falling back to rule-based parser if LLM fails or is unconfigured."),
     seed: int = typer.Option(42, "--seed", help="Random seed."),
     out_dir: Path = typer.Option(Path("./archsim_output"), "--out", "-o", help="Output directory for generated dataset."),
 ) -> None:
     """Run full pipeline: parse -> predict mock actors -> simulate telemetry -> export logs."""
-    spec = _load_spec(source, text, input_fmt)
+    spec = _load_spec(source, text, input_fmt, use_llm=use_llm, allow_fallback=not strict_llm)
     cfg = ScaleConfig(
         preset=scale,
         total_actors=total_actors,
