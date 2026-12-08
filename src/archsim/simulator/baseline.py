@@ -1,3 +1,4 @@
+
 """Baseline (benign) security telemetry event generators for every log source."""
 
 from __future__ import annotations
@@ -17,7 +18,7 @@ from archsim.models import (
 )
 from archsim.simulator.context import TopologyContext
 
-BENIGN_OFFICE_PROCS = (
+BENIGN_WIN_OFFICE_PROCS = (
     ("explorer.exe", "chrome.exe", r"C:\Program Files\Google\Chrome\Application\chrome.exe --profile-directory=Default"),
     ("explorer.exe", "OUTLOOK.EXE", r"C:\Program Files\Microsoft Office\root\Office16\OUTLOOK.EXE"),
     ("OUTLOOK.EXE", "EXCEL.EXE", r"C:\Program Files\Microsoft Office\root\Office16\EXCEL.EXE Q4_Forecast.xlsx"),
@@ -25,7 +26,23 @@ BENIGN_OFFICE_PROCS = (
     ("services.exe", "svchost.exe", r"C:\Windows\System32\svchost.exe -k netsvcs"),
 )
 
-BENIGN_DEV_PROCS = (
+BENIGN_WIN_DEV_PROCS = (
+    ("pwsh.exe", "git.exe", "git.exe pull origin main"),
+    ("pwsh.exe", "kubectl.exe", "kubectl.exe get pods -n production"),
+    ("pwsh.exe", "python.exe", "python.exe -m pytest tests/"),
+    ("pwsh.exe", "docker.exe", "docker.exe build -t app-service:local ."),
+    ("pwsh.exe", "ssh.exe", r"ssh.exe -i C:\Users\dev\.ssh\id_ed25519 dev@bastion.corp.example.com"),
+)
+
+BENIGN_MAC_OFFICE_PROCS = (
+    ("launchd", "Google Chrome", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --profile-directory=Default"),
+    ("launchd", "Microsoft Outlook", "/Applications/Microsoft Outlook.app/Contents/MacOS/Microsoft Outlook"),
+    ("Microsoft Outlook", "Microsoft Excel", "/Applications/Microsoft Excel.app/Contents/MacOS/Microsoft Excel Q4_Forecast.xlsx"),
+    ("launchd", "Slack", "/Applications/Slack.app/Contents/MacOS/Slack"),
+    ("launchd", "Finder", "/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder"),
+)
+
+BENIGN_UNIX_DEV_PROCS = (
     ("zsh", "git", "git pull origin main"),
     ("zsh", "kubectl", "kubectl get pods -n production"),
     ("zsh", "python3", "python3 -m pytest tests/"),
@@ -159,6 +176,16 @@ def select_weighted_log_source(
     return rng.choices(sources, weights=weights, k=1)[0]
 
 
+def _endpoint_meta(actor: MockActor) -> dict[str, Any]:
+    if actor.endpoint is None:
+        return {}
+    return {
+        "os_type": actor.endpoint.os_type,
+        "os_version": actor.endpoint.os_version,
+        "mac_address": actor.endpoint.mac_address,
+    }
+
+
 def generate_baseline_event(
     rng: random.Random,
     spec: ArchitectureSpec,
@@ -194,10 +221,15 @@ def generate_baseline_event(
     details: dict[str, Any] = {}
 
     if source == LogSourceType.EDR_PROCESS:
-        if actor.behavior.privilege_level in ("elevated", "admin"):
-            parent, proc, cmd = rng.choice(BENIGN_DEV_PROCS)
+        os_type = actor.endpoint.os_type if actor.endpoint else "windows"
+        is_dev = actor.behavior.privilege_level in ("elevated", "admin")
+        if os_type == "windows":
+            proc_pool = BENIGN_WIN_DEV_PROCS if is_dev else BENIGN_WIN_OFFICE_PROCS
+        elif os_type == "macos":
+            proc_pool = BENIGN_UNIX_DEV_PROCS if is_dev else BENIGN_MAC_OFFICE_PROCS
         else:
-            parent, proc, cmd = rng.choice(BENIGN_OFFICE_PROCS)
+            proc_pool = BENIGN_UNIX_DEV_PROCS
+        parent, proc, cmd = rng.choice(proc_pool)
         event_type = "process_creation"
         action = "process_start"
         details = {
@@ -208,31 +240,51 @@ def generate_baseline_event(
             "ppid": rng.randint(400, 1199),
             "sha256": hashlib.sha256(cmd.encode()).hexdigest(),
             "signed": True,
-            "os_type": actor.endpoint.os_type if actor.endpoint else "windows",
+            **(_endpoint_meta(actor) or {"os_type": os_type}),
         }
 
     elif source == LogSourceType.EDR_NETWORK:
+        os_type = actor.endpoint.os_type if actor.endpoint else "windows"
+        is_dev = actor.behavior.privilege_level in ("elevated", "admin")
+        if os_type == "windows":
+            net_proc = "chrome.exe"
+        elif os_type == "macos" and not is_dev:
+            net_proc = "Google Chrome"
+        else:
+            net_proc = "curl"
         domain = rng.choice(BENIGN_DOMAINS)
         event_type = "endpoint_network_connect"
         action = "tcp_connect"
         dst_ip = f"52.{rng.randint(10, 220)}.{rng.randint(1, 250)}.{rng.randint(1, 250)}"
         details = {
-            "process_name": "chrome.exe" if (actor.endpoint and actor.endpoint.os_type == "windows") else "curl",
+            "process_name": net_proc,
             "dst_domain": domain,
             "dst_port": 443,
             "protocol": "tcp",
             "bytes_out": rng.randint(512, 24000),
             "bytes_in": rng.randint(1024, 180000),
+            **_endpoint_meta(actor),
         }
 
     elif source == LogSourceType.EDR_FILE:
+        os_type = actor.endpoint.os_type if actor.endpoint else "windows"
         fname = rng.choice(("Q4_Budget.xlsx", "Architecture_Review.pdf", "notes.md", "deploy.yaml", "invoice_042.pdf"))
         event_type = "file_modification"
         action = rng.choice(("file_write", "file_read"))
+        if os_type == "windows":
+            file_path = f"C:\\Users\\{actor.username}\\Documents\\{fname}"
+            file_proc = "EXCEL.EXE" if fname.endswith(".xlsx") else "code.exe"
+        elif os_type == "macos":
+            file_path = f"/Users/{actor.username}/Documents/{fname}"
+            file_proc = "Microsoft Excel" if fname.endswith(".xlsx") else "Code"
+        else:
+            file_path = f"/home/{actor.username}/work/{fname}"
+            file_proc = "python3" if fname.endswith(".xlsx") else "code"
         details = {
-            "file_path": f"C:\\Users\\{actor.username}\\Documents\\{fname}",
-            "process_name": "EXCEL.EXE" if fname.endswith(".xlsx") else "code.exe",
+            "file_path": file_path,
+            "process_name": file_proc,
             "file_size_bytes": rng.randint(4096, 2500000),
+            **_endpoint_meta(actor),
         }
 
     elif source in (LogSourceType.EDR_DNS, LogSourceType.DNS_QUERY):
@@ -249,6 +301,7 @@ def generate_baseline_event(
             "rcode": "NOERROR",
             "dns_server_ip": dns_server_ip,
             "resolved_ip": f"13.{rng.randint(20, 240)}.{rng.randint(1, 250)}.{rng.randint(1, 250)}",
+            **(_endpoint_meta(actor) if source == LogSourceType.EDR_DNS else {}),
         }
 
     elif source == LogSourceType.IDP_AUTH:

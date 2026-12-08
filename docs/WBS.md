@@ -6,20 +6,41 @@
 
 ---
 
-## 1. 핵심 개발 원칙
+## 1. 프로젝트 10대 핵심 원칙 (Design & Engineering Rules)
 
-1. **모든 버그는 P0** — 버그·예외·논리적 결함은 발견 즉시 최우선 수정하며, **한 단계(WBS 항목)를 수행할 때마다 반드시 자동 검증(단위·회귀·경계값 테스트 및 스모크 체크)을 통과해야 완료(`✅`)로 처리**합니다.
-2. **P1까지는 기존 기능의 완성도 극대화** — 새로운 외부 연동이나 부가 기능(P2)보다 현재 구현된 파서·예측기·시뮬레이터·익스포터·CLI/API가 **에러·버그·논리적 모순 없이 완벽히 동작**하도록 만드는 데 집중합니다.
-3. **모든 코드·필드는 존재 이유를 가진다 (Zero Dead Code / Zero Unused Fields)** — 모델·파서·팩토리에 선언된 모든 필드와 변수가 실제 시뮬레이션·예측·검증에 사용되거나, 불필요하다면 제거되어야 합니다.
-4. **LLM-First 의미 해석 + 결정론적 가드레일 + 테스트 격리** — 비정형 자연어·시나리오 설계는 OpenAI 호환 LLM(Structured Output)을 우선 활용하되, Pydantic 스키마·Enum·엣지 무결성 검증 및 대량 타임시리즈 시뮬레이션(`--seed` 재현성)은 결정론적 코드가 책임집니다. 또한 `pytest` 기본 실행은 `tests/conftest.py`로 라이브 LLM 호출을 차단하고 실제 연동 테스트는 `@pytest.mark.live_llm`으로 격리합니다.
+1. **모든 버그는 P0** — 버그·예외·논리 결함은 발견 즉시 최우선 수정하며, 한 단계를 수행할 때마다 자동 검증(단위·회귀·스모크 체크)을 통과해야 완료(`✅`)로 처리합니다.
+2. **동작 테스트보다 도메인 불변성(Invariant) 테스트 우선** — "에러 없이 끝난다"가 아니라 *"무권한 액터가 감사 로그를 내지 않는가", "로그인 전에 결제가 일어나지 않는가", "1분 창에서 시간이 넘치지 않는가"* 를 검증합니다.
+3. **Zero Dead Code / Zero Unused Fields** — 모델·파서·팩토리에 선언된 모든 필드와 변수는 실제 시뮬레이션·예측·검증에 쓰여야 하며, 쓰지 않으면 제거합니다.
+4. **단일 진실 공급원(Single Source of Truth)** — 서브넷 대역(`ZONE_SUBNET_PREFIX`), 시간대 기준, 카탈로그 규칙은 한 곳에만 정의하고 다른 모듈이 중복 하드코딩하지 않습니다.
+5. **"What(내용)"은 LLM, "How(구조·실행)"는 결정론적 코드** — 도메인명·부서/서비스명·컴포넌트별 API/SQL/버킷·다채로운 작업 에피소드는 LLM 배치 생성으로 현실성을 확보하고, 스키마 검증·고유 ID/IP/MAC·시간/권한/OS 불변식·대량 실행(`--seed` 재현성)·포맷 직렬화는 코드 엔진이 책임집니다.
+6. **LLM 가드레일 · 오프라인 Fallback · 테스트 격리** — 모든 LLM 출력은 Pydantic/Enum 가드레일로 정제하고, 무키/장애 시 결정론적 Fallback을 유지하며, 기본 `pytest`는 `tests/conftest.py`로 라이브 LLM 호출을 차단합니다(`@pytest.mark.live_llm` 분리).
+7. **시크릿 보호 & 전역 상태 비변조** — API 키는 `SecretStr`과 `.gitignore`(`.env`)로 보호하고, `.env` 로더 등 설정 코드는 `os.environ` 같은 전역 상태를 변조하지 않습니다.
+8. **하위 소비자(Downstream Consumer) 계약 존중** — 상위 모듈 변경 시 Syslog 앞 5개 키 순서, OCSF 스키마, REST API 422/502 상태 코드 등 소비자 계약을 함께 확인합니다.
+9. **원자적 커밋(Atomic Commit) 단위 진행** — 한 번에 한 기능(1~2 핵심 파일 + 전용 테스트)만 구현·검증해 깔끔한 Git 이력을 유지합니다.
+10. **P1 완성도 우선** — 외부 SIEM 연동·웹 UI(P2)로 넘어가기 전에 파서·예측기·시뮬레이터·익스포터의 무오류·무버그·리얼리즘을 완성합니다.
+
+---
+
+## 1-1. 설계 아키텍처 기준 (LLM vs 결정론적 코드 경계)
+
+| # | 기능 단위 (모듈) | LLM 사용 | 공학적 역할 분담 |
+| :-: | :--- | :-: | :--- |
+| 1 | 정형 파서 (`topology.py`, `terraform.py`, `kubernetes.py`) | ❌ 미사용 | 엄격한 문법의 기계 가독 입력 — 정형 파서가 100% 정확·무료 |
+| 2 | 비정형 자연어 파서 (`natural_language.py`) | ✅ 사용 (규칙 Fallback) | 부정문·다중 인스턴스·관계 추출(1회 호출 + `parse_topology_dict` 가드레일) |
+| 3 | 정규화 · 토폴로지 인덱싱 (`base.py`, `context.py`) | ❌ 미사용 | 무충돌 IP/FQDN 할당, `edges` 그래프 무결성 보장 |
+| 4 | 액터 수량/식별자 (`rules.py`, `factory.py`) + `DomainContext` | 🔀 하이브리드 | 수량 산술·IP/MAC/Agent ID는 코드, 도메인/부서/서비스명은 LLM 1회 주입(`DomainContext`) |
+| 5 | 컴포넌트별 `TelemetryPlan` & `EpisodeGenerator` (Phase 3) | ✅ 사용 (기본 풀 Fallback) | 자산 의미별 SQL/URI/버킷 및 다양한 작업 에피소드 배치 생성 |
+| 6 | 공격 시나리오 & 커스텀 DSL (`threats.py`, Phase 3 DSL) | 🔀 하이브리드 | 벤치마크용 기본 체인은 코드, 아키텍처 맞춤형 시나리오·DSL 초안은 LLM |
+| 7 | 대량 실행 루프 (`simulator/__init__.py`, `baseline.py`, `sessions.py`) | ❌ 미사용 | LLM이 생성한 `DomainContext`/에피소드/DSL을 시간·권한·OS·`--seed` 규칙으로 고속 전개 |
+| 8 | 멀티 포맷 익스포터 · 탐지 평가기 (`ocsf.py`, `syslog_cef.py`) | ❌ 미사용 | OCSF v1.1/Syslog/CEF 프로토콜 정합성 및 Precision/Recall/F1 수식 계산 |
 
 ---
 
 ## 2. 프로젝트 현황 요약
 
-- **현재 상태**: **Phase 1 (Core Engine MVP) 완료** → **Phase 2 `2.1`·`2.1b`·`2.2`·`2.3` 완료, 다음 `2.4` 진행 대기**
-- **코드베이스**: 커밋 `4b65743` (`Initial commit: archsim core engine`), 29개 파일 기반 확장
-- **검증 기준**: `.venv/bin/pytest -v` (**46/46 통과** — 기존 8건 + P0 14건 + LLM 7건 + `2.2` 3건 + `2.3-1` 3건 + 불변성 6건 + `2.3-2` 4건 + `2.3-3` 1건)
+- **현재 상태**: **Phase 1 (Core Engine MVP) 완료** → **Phase 2 `2.1`·`2.1b`·`2.2`·`2.3`·`2.4-1` 완료, 다음 `2.4-2` 진행 대기**
+- **코드베이스**: 커밋 `4b65743` 기반 확장 진행 중
+- **검증 기준**: `.venv/bin/pytest -v` (**51/51 통과**)
 
 ---
 
@@ -85,7 +106,7 @@ flowchart LR
 | `2.1b` | 12/08 | **OpenAI 호환 멀티 프로바이더 LLM 자연어 파서 전환 & 보안·격리 정비**                  | `src/archsim/llm.py` (`SecretStr`, `.env` 로더, `429`/`5xx` 백오프 재시도, `OpenAICompatibleLLMClient`), `natural_language.py` LLM Structured Output 우선 파싱 + Fallback, CLI `--llm/--no-llm`/`--strict-llm`, API `/health` 상태 & `use_llm`/`strict_llm`, `.gitignore`/`.env.example`, `tests/conftest.py` 테스트 격리. **검증**: `tests/test_llm_parser.py` + `pytest -v` (29/29)                 | **P1**    | ✅ 완료 (`2026-12-08`) |
 | `2.2`  | 12/09 | **자산 고정 IP/FQDN 할당 & `edges`/`environments`/`tags` 실사용 연결**            | 컴포넌트별 결정론적 사설 IP·FQDN 부여(`models.py`, `parsers/base.py`, `parsers/topology.py`), `TopologyContext`(`simulator/context.py`) 기반 `edges` 멀티홉 상관관계·`environments`·`tags` 실사용 연결(`baseline.py`, `threats.py`, `simulator/__init__.py`, `ocsf.py`). **검증**: `tests/test_topology_ip_and_edges.py` + `pytest -v` (32/32) | **P0/P1** | ✅ 완료 (`2026-12-08`) |
 | `2.3`  | 12/09 | **`active_hours_utc`/`privilege_level`/`typical_actions` 실사용 + Stateful 세션** | `2.3-1` 시간대 가중치 분포·버스트(`simulator/__init__.py`), `2.3-2` 권한·행위 제약(`baseline.py`), `2.3-3` Stateful 세션 시퀀스(`simulator/sessions.py`). **검증**: `test_time_distribution.py`, `test_invariants.py`, `test_behavior_profile.py`, `test_sessions.py` + `pytest -v` (46/46) | **P1**    | ✅ 완료 (`2026-12-08`) |
-| `2.4`  | 12/10 | **OS별 행위 현실화 & `os_version`/`mac_address` 반영 + 오탐 노이즈**                | Windows/macOS/Linux별 프로세스·파일 경로·공격 체인 분기, 동적 PID/PPID 트리 생성, `os_version`/`mac_address` 반영, 오탐 유발 정상 행위(Benign Anomaly) 추가. **검증**: macOS/Linux 단말 Windows 경로 0건 및 PID 중복 제거 테스트                                                                                                                                                                                                  | **P1**    | ⬜ 대기                  |
+| `2.4`  | 12/10 | **OS별 행위 현실화 & `os_version`/`mac_address` 반영 + 오탐 노이즈**                | `2.4-1` (`✅ 완료`: `baseline.py` OS별 프로세스/경로·`os_version`/`mac_address` 반영, `51/51` 통과), `2.4-2` (`threats.py` OS별 공격 체인·동적 PID/PPID 트리), `2.4-3` (오탐 유발 정상 행위 Benign Anomaly). **검증**: `test_os_realism.py` + `pytest -v` | **P1**    | 🚧 진행중 |
 | `2.5`  | 12/10 | **OCSF v1.1 스키마 정합성 보강 및 검증**                                                | `activity_id`, `type_uid` (`class_uid * 100 + activity_id`), `device.mac`/`os` 등 OCSF v1.1 필수 필드 보강 및 스키마 검증. **검증**: 모든 로그 소스별 OCSF 변환 스키마 검증 테스트                                                                                                                                                                                                                                            | **P1**    | ⬜ 대기                  |
 
 ### Phase 3. 파서 확장 & 공격 시나리오 고도화 (`3.1`~`3.4`) — 📋 예정 (`2026-12-11` ~ `2026-12-13`)
@@ -94,8 +115,8 @@ flowchart LR
 | :------ | :---- | :------------------------------------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :----------- | :------ |
 | `3.1` | 12/11 | **Terraform 파서 고도화**                                | `terraform show -json` Plan JSON 파싱, `module`/`variable`/`locals` 해석, 중첩 블록 안전 파싱. **검증**: 모듈/변수 포함 TF 및 Plan JSON 파싱 테스트                                                        | **P1** | ⬜ 대기 |
 | `3.2` | 12/12 | **Kubernetes 파서 고도화 & Docker Compose 지원**         | `Service` 노출 타입, RBAC(`ClusterRoleBinding`) 과권한, `privileged` Pod 탐지, `docker-compose.yml` 파서 추가. **검증**: K8s RBAC/노출 및 Compose 파싱 테스트                                              | **P1** | ⬜ 대기 |
-| `3.3` | 12/13 | **MITRE ATT&CK 시나리오 확장 (LLM 보조 초안 옵션 포함)** | Ransomware, CI/CD Supply Chain, Cloud IMDS/SSRF, DNS Tunneling, Impossible Travel, Container Escape 추가 및 아키텍처 맞춤형 LLM 시나리오 초안 생성 옵션 지원. **검증**: 각 시나리오 체인·MITRE 라벨·상관 ID 검증 | **P1** | ⬜ 대기 |
-| `3.4` | 12/13 | **YAML 기반 사용자 정의 시나리오 DSL & LLM 생성기**      | 사용자가 YAML로 커스텀 다단계 공격 체인을 정의하거나 자연어에서 LLM으로 DSL 초안을 생성·검증하는 로더 구현. **검증**: 커스텀 DSL 시뮬레이션 E2E 테스트                                                            | **P2** | ⬜ 대기 |
+| `3.3` | 12/13 | **LLM 기반 `DomainContext` · `TelemetryPlan` · `EpisodeGenerator`** | 아키텍처별 도메인/부서/서비스명(`DomainContext`), 컴포넌트별 SQL/URI/버킷 풀(`TelemetryPlan`), 역할·OS별 다채로운 정상/위협 작업 에피소드(`EpisodeGenerator`)를 LLM 배치 생성 + 파라미터 변주·오프라인 Fallback으로 구현. **검증**: 도메인 일치성·스키마 가드레일·재현성 테스트 | **P1** | ⬜ 대기 |
+| `3.4` | 12/13 | **MITRE ATT&CK 시나리오 확장 & YAML/LLM 커스텀 DSL**      | Ransomware, CI/CD Supply Chain, Cloud IMDS/SSRF, DNS Tunneling, Impossible Travel, Container Escape 추가 및 YAML/LLM 기반 커스텀 공격 체인 DSL 로더 구현. **검증**: 시나리오 체인·MITRE 라벨·커스텀 DSL E2E 테스트 | **P1/P2** | ⬜ 대기 |
 
 ### Phase 4. 대용량 스트리밍, SIEM 연동 & 웹 UI (`4.1`~`4.4`) — 📋 예정 (`2026-12-14` ~ `2026-12-17`)
 
