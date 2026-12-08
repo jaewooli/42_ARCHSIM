@@ -7,6 +7,7 @@ from collections import Counter
 from datetime import datetime, timedelta, timezone
 
 from archsim.models import (
+    ActorCategory,
     ArchitectureSpec,
     LogSourceType,
     PredictionResult,
@@ -19,6 +20,60 @@ from archsim.predictor import predict_actors
 from archsim.simulator.baseline import generate_baseline_event
 from archsim.simulator.context import TopologyContext
 from archsim.simulator.threats import generate_threat_chain
+
+
+def _is_hour_in_range(hour: int, start_hour: int, end_hour: int) -> bool:
+    """Check whether a UTC hour falls inside [start_hour, end_hour], supporting midnight wrap-around."""
+    if start_hour <= end_hour:
+        return start_hour <= hour <= end_hour
+    return hour >= start_hour or hour <= end_hour
+
+
+def _sample_timestamp(
+    rng: random.Random,
+    start_dt: datetime,
+    window_sec: int,
+    active_hours_utc: tuple[int, int],
+    prefer_off_hours: bool = False,
+    burst_anchor_offset: int | None = None,
+) -> datetime:
+    """Sample a timestamp weighted by active_hours_utc, off-hours anomaly, or burst clustering."""
+    if window_sec <= 0:
+        return start_dt
+
+    if burst_anchor_offset is not None:
+        jitter = min(300, max(30, window_sec // 10))
+        lo = max(0, burst_anchor_offset - jitter)
+        hi = min(window_sec, burst_anchor_offset + jitter)
+        return start_dt + timedelta(seconds=rng.randint(lo, hi))
+
+    if active_hours_utc == (0, 23) and not prefer_off_hours:
+        return start_dt + timedelta(seconds=rng.randint(0, window_sec))
+
+    slots: list[tuple[int, int, int]] = []
+    cursor = 0
+    while cursor <= window_sec:
+        cur_dt = start_dt + timedelta(seconds=cursor)
+        secs_to_next_hour = 3600 - (cur_dt.minute * 60 + cur_dt.second)
+        slot_end = min(window_sec, cursor + secs_to_next_hour - 1)
+        slots.append((cursor, slot_end, cur_dt.hour))
+        cursor = slot_end + 1
+
+    weights = [
+        (slot_end - slot_start + 1)
+        * (
+            8.0
+            if (
+                (not _is_hour_in_range(slot_hour, active_hours_utc[0], active_hours_utc[1]))
+                if prefer_off_hours
+                else _is_hour_in_range(slot_hour, active_hours_utc[0], active_hours_utc[1])
+            )
+            else 1.0
+        )
+        for slot_start, slot_end, slot_hour in slots
+    ]
+    slot_start, slot_end, _ = rng.choices(slots, weights=weights, k=1)[0]
+    return start_dt + timedelta(seconds=rng.randint(slot_start, slot_end))
 
 
 def simulate_telemetry(
@@ -45,13 +100,20 @@ def simulate_telemetry(
         if actor.is_threat:
             # Generate 1-2 background normal events for compromised/insider actors to blend in
             if actor.endpoint is not None:
+                bg_window = max(1, window_sec // 3)
                 for seq in range(2):
-                    offset = rng.randint(0, max(1, window_sec // 3))
-                    ts = start_dt + timedelta(seconds=offset)
+                    ts = _sample_timestamp(rng, start_dt, bg_window, actor.behavior.active_hours_utc)
                     events.append(generate_baseline_event(rng, spec, actor, rng.choice(sources), ts, seq, ctx=ctx))
             # Generate correlated multi-step attack chain
-            chain_offset = rng.randint(0, max(1, window_sec - 360))
-            chain_ts = start_dt + timedelta(seconds=chain_offset)
+            chain_window = max(1, window_sec - 360)
+            prefer_off_hours = actor.category == ActorCategory.INSIDER_THREAT
+            chain_ts = _sample_timestamp(
+                rng,
+                start_dt,
+                chain_window,
+                actor.behavior.active_hours_utc,
+                prefer_off_hours=prefer_off_hours,
+            )
             events.extend(generate_threat_chain(rng, spec, actor, chain_ts, ctx=ctx))
         else:
             mult = activity_mult.get(actor.behavior.activity_level, 1.0)
@@ -60,9 +122,18 @@ def simulate_telemetry(
             low = max(1, int(mean_count * 0.5))
             high = max(low + 1, int(mean_count * 1.5))
             num_events = rng.randint(low, high)
+            burst_anchor: int | None = None
+            if actor.behavior.activity_level == "burst":
+                anchor_dt = _sample_timestamp(rng, start_dt, window_sec, actor.behavior.active_hours_utc)
+                burst_anchor = int((anchor_dt - start_dt).total_seconds())
             for seq in range(num_events):
-                offset = rng.randint(0, window_sec)
-                ts = start_dt + timedelta(seconds=offset)
+                ts = _sample_timestamp(
+                    rng,
+                    start_dt,
+                    window_sec,
+                    actor.behavior.active_hours_utc,
+                    burst_anchor_offset=burst_anchor,
+                )
                 src = rng.choice(sources)
                 ev = generate_baseline_event(rng, spec, actor, src, ts, seq, ctx=ctx)
                 events.append(ev)
