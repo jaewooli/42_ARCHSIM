@@ -38,9 +38,9 @@
 
 ## 2. 프로젝트 현황 요약
 
-- **현재 상태**: **Phase 1 (Core Engine MVP) 완료** → **Phase 2 `2.1`·`2.1b`·`2.2`·`2.3`·`2.4-1` 완료, 다음 `2.4-2` 진행 대기**
+- **현재 상태**: **Phase 1 (Core Engine MVP) 완료** → **Phase 2 `2.1`~`2.4` 완료, 다음 `2.5` 진행 대기**
 - **코드베이스**: 커밋 `4b65743` 기반 확장 진행 중
-- **검증 기준**: `.venv/bin/pytest -v` (**51/51 통과**)
+- **검증 기준**: `.venv/bin/pytest -v` (**55/55 통과**)
 
 ---
 
@@ -80,8 +80,8 @@ flowchart LR
 | `BehaviorProfile.active_hours_utc`      | 생성만 되고 미사용 | `simulate_telemetry()`가 균일 분포(`rng.randint`)만 사용  | ✅ `2.3-1`에서 시간대 가중치·버스트·야간 편향 연결 완료 |
 | `BehaviorProfile.privilege_level`       | 생성만 되고 미사용 | 권한 수준에 따른 액션·실패율·타겟 차등 미반영               | ✅ `2.3-2`에서 권한별 HTTP/SSH/K8s/DB/MFA 제약 연결 완료 |
 | `BehaviorProfile.typical_actions`       | 생성만 되고 미사용 | 베이스라인 이벤트가 `typical_actions`를 무시하고 랜덤 선택  | ✅ `2.3-2`에서 가중 로그소스·액션 매핑 연결 완료 |
-| `EndpointProfile.os_version`            | 생성만 되고 미사용 | 이벤트 및 OS 분기 로직에서 미참조                             | `2.4` (OS별 단말 메타/이벤트 연결)   |
-| `EndpointProfile.mac_address`           | 생성만 되고 미사용 | EDR 네트워크/프로세스/OCSF device에 미노출                    | `2.4` / `2.5` (단말 식별자 연결)   |
+| `EndpointProfile.os_version`            | 생성만 되고 미사용 | 이벤트 및 OS 분기 로직에서 미참조                             | ✅ `2.4-1`/`2.4-2`에서 `EDR_*` 단말 메타 연결 완료 |
+| `EndpointProfile.mac_address`           | 생성만 되고 미사용 | EDR 네트워크/프로세스/OCSF device에 미노출                    | ✅ `2.4-1`/`2.4-2`에서 `EDR_*` 연결 완료 (`2.5` OCSF `device.mac` 예정) |
 
 ---
 
@@ -106,7 +106,7 @@ flowchart LR
 | `2.1b` | 12/08 | **OpenAI 호환 멀티 프로바이더 LLM 자연어 파서 전환 & 보안·격리 정비**                  | `src/archsim/llm.py` (`SecretStr`, `.env` 로더, `429`/`5xx` 백오프 재시도, `OpenAICompatibleLLMClient`), `natural_language.py` LLM Structured Output 우선 파싱 + Fallback, CLI `--llm/--no-llm`/`--strict-llm`, API `/health` 상태 & `use_llm`/`strict_llm`, `.gitignore`/`.env.example`, `tests/conftest.py` 테스트 격리. **검증**: `tests/test_llm_parser.py` + `pytest -v` (29/29)                 | **P1**    | ✅ 완료 (`2026-12-08`) |
 | `2.2`  | 12/09 | **자산 고정 IP/FQDN 할당 & `edges`/`environments`/`tags` 실사용 연결**            | 컴포넌트별 결정론적 사설 IP·FQDN 부여(`models.py`, `parsers/base.py`, `parsers/topology.py`), `TopologyContext`(`simulator/context.py`) 기반 `edges` 멀티홉 상관관계·`environments`·`tags` 실사용 연결(`baseline.py`, `threats.py`, `simulator/__init__.py`, `ocsf.py`). **검증**: `tests/test_topology_ip_and_edges.py` + `pytest -v` (32/32) | **P0/P1** | ✅ 완료 (`2026-12-08`) |
 | `2.3`  | 12/09 | **`active_hours_utc`/`privilege_level`/`typical_actions` 실사용 + Stateful 세션** | `2.3-1` 시간대 가중치 분포·버스트(`simulator/__init__.py`), `2.3-2` 권한·행위 제약(`baseline.py`), `2.3-3` Stateful 세션 시퀀스(`simulator/sessions.py`). **검증**: `test_time_distribution.py`, `test_invariants.py`, `test_behavior_profile.py`, `test_sessions.py` + `pytest -v` (46/46) | **P1**    | ✅ 완료 (`2026-12-08`) |
-| `2.4`  | 12/10 | **OS별 행위 현실화 & `os_version`/`mac_address` 반영 + 오탐 노이즈**                | `2.4-1` (`✅ 완료`: `baseline.py` OS별 프로세스/경로·`os_version`/`mac_address` 반영, `51/51` 통과), `2.4-2` (`threats.py` OS별 공격 체인·동적 PID/PPID 트리), `2.4-3` (오탐 유발 정상 행위 Benign Anomaly). **검증**: `test_os_realism.py` + `pytest -v` | **P1**    | 🚧 진행중 |
+| `2.4`  | 12/10 | **OS별 행위 현실화 & `os_version`/`mac_address` 반영 + 오탐 노이즈**                | `2.4-1` (`baseline.py` OS별 프로세스/경로·`os_version`/`mac_address`), `2.4-2` (`threats.py` OS별 공격 체인·동적 PID/PPID 트리), `2.4-3` (OS별 오탐 유발 정상 행위 Benign Anomaly). **검증**: `test_os_realism.py`, `test_benign_anomalies.py` + `pytest -v` (55/55) | **P1**    | ✅ 완료 (`2026-12-09`) |
 | `2.5`  | 12/10 | **OCSF v1.1 스키마 정합성 보강 및 검증**                                                | `activity_id`, `type_uid` (`class_uid * 100 + activity_id`), `device.mac`/`os` 등 OCSF v1.1 필수 필드 보강 및 스키마 검증. **검증**: 모든 로그 소스별 OCSF 변환 스키마 검증 테스트                                                                                                                                                                                                                                            | **P1**    | ⬜ 대기                  |
 
 ### Phase 3. 파서 확장 & 공격 시나리오 고도화 (`3.1`~`3.4`) — 📋 예정 (`2026-12-11` ~ `2026-12-13`)
@@ -141,4 +141,4 @@ flowchart LR
 
 1. 새로운 WBS 항목 시작 전 [docs/WBS.md](file:///home/jaeu1341/42_ARCHSIM/docs/WBS.md)의 상태와 검증 기준을 확인합니다.
 2. 구현 완료 후 **반드시 자동 검증 테스트를 작성·실행**하고 통과 여부를 확인한 뒤에만 `✅ 완료 (YYYY-MM-DD)`로 갱신합니다.
-3. 완료 후 다음 WBS 항목(`2.4` → `2.5` → `3.1` → ...)을 즉시 상기시킵니다.
+3. 완료 후 다음 WBS 항목(`2.5` → `3.1` → `3.2` → ...)을 즉시 상기시킵니다.

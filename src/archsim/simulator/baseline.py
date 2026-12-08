@@ -9,6 +9,7 @@ from datetime import datetime
 from typing import Any
 
 from archsim.models import (
+    ActorCategory,
     ArchitectureSpec,
     InfraComponent,
     LogSourceType,
@@ -219,17 +220,51 @@ def generate_baseline_event(
     severity = Severity.INFO
     dst_ip = resolved_ip
     details: dict[str, Any] = {}
+    labels: dict[str, Any] = {"is_malicious": False}
 
     if source == LogSourceType.EDR_PROCESS:
         os_type = actor.endpoint.os_type if actor.endpoint else "windows"
         is_dev = actor.behavior.privilege_level in ("elevated", "admin")
-        if os_type == "windows":
-            proc_pool = BENIGN_WIN_DEV_PROCS if is_dev else BENIGN_WIN_OFFICE_PROCS
-        elif os_type == "macos":
-            proc_pool = BENIGN_UNIX_DEV_PROCS if is_dev else BENIGN_MAC_OFFICE_PROCS
+        if (
+            not actor.is_threat
+            and actor.category in (ActorCategory.PRIVILEGED_ADMIN, ActorCategory.INTERNAL_DEVELOPER)
+            and rng.random() < 0.12
+        ):
+            if actor.category == ActorCategory.PRIVILEGED_ADMIN:
+                if os_type == "windows":
+                    parent, proc, cmd = (
+                        "pwsh.exe",
+                        "powershell.exe",
+                        r"powershell.exe -NoProfile -File C:\Ops\cert-rotation-check.ps1",
+                    )
+                else:
+                    parent = "zsh" if os_type == "macos" else "bash"
+                    proc = "bash"
+                    cmd = "bash /opt/ops/cert-rotation-check.sh --verify"
+                labels["is_benign_anomaly"] = True
+                labels["anomaly_reason"] = "legitimate_admin_script"
+            else:
+                if os_type == "windows":
+                    parent, proc, cmd = (
+                        "pwsh.exe",
+                        "curl.exe",
+                        "curl.exe -s https://api.corp.example.com/healthz",
+                    )
+                else:
+                    parent = "zsh" if os_type == "macos" else "bash"
+                    proc = "curl"
+                    cmd = "curl -s https://api.corp.example.com/healthz | jq ."
+                labels["is_benign_anomaly"] = True
+                labels["anomaly_reason"] = "legitimate_dev_diagnostics"
+            severity = Severity.LOW
         else:
-            proc_pool = BENIGN_UNIX_DEV_PROCS
-        parent, proc, cmd = rng.choice(proc_pool)
+            if os_type == "windows":
+                proc_pool = BENIGN_WIN_DEV_PROCS if is_dev else BENIGN_WIN_OFFICE_PROCS
+            elif os_type == "macos":
+                proc_pool = BENIGN_UNIX_DEV_PROCS if is_dev else BENIGN_MAC_OFFICE_PROCS
+            else:
+                proc_pool = BENIGN_UNIX_DEV_PROCS
+            parent, proc, cmd = rng.choice(proc_pool)
         event_type = "process_creation"
         action = "process_start"
         details = {
@@ -348,19 +383,33 @@ def generate_baseline_event(
 
     elif source in (LogSourceType.HTTP_ACCESS, LogSourceType.WAF):
         typical = set(actor.behavior.typical_actions)
-        if actor.behavior.privilege_level == "anonymous":
-            if "robots_fetch" in typical and rng.random() < 0.35:
-                method, path, status = ("GET", "/robots.txt", 200)
-            else:
-                method, path, status = rng.choice(BENIGN_PUBLIC_HTTP_PATHS)
-        elif "partner_api_sync" in typical or "webhook_deliver" in typical:
-            method, path, status = rng.choice(BENIGN_PARTNER_HTTP_PATHS)
-        elif "checkout" in typical and rng.random() < 0.30:
-            method, path, status = ("POST", "/api/v1/orders", 201)
+        if (
+            source == LogSourceType.HTTP_ACCESS
+            and not actor.is_threat
+            and actor.category == ActorCategory.SECURITY_AGENT
+            and rng.random() < 0.12
+        ):
+            method, path, status = rng.choice((("GET", "/.well-known/security.txt", 404), ("GET", "/admin/health", 404)))
+            event_type = "http_request"
+            action = "get"
+            outcome = "failure"
+            severity = Severity.LOW
+            labels["is_benign_anomaly"] = True
+            labels["anomaly_reason"] = "authorized_vuln_scan"
         else:
-            method, path, status = rng.choice(BENIGN_HTTP_PATHS)
-        event_type = "waf_inspection" if source == LogSourceType.WAF else "http_request"
-        action = "allow" if source == LogSourceType.WAF else method.lower()
+            if actor.behavior.privilege_level == "anonymous":
+                if "robots_fetch" in typical and rng.random() < 0.35:
+                    method, path, status = ("GET", "/robots.txt", 200)
+                else:
+                    method, path, status = rng.choice(BENIGN_PUBLIC_HTTP_PATHS)
+            elif "partner_api_sync" in typical or "webhook_deliver" in typical:
+                method, path, status = rng.choice(BENIGN_PARTNER_HTTP_PATHS)
+            elif "checkout" in typical and rng.random() < 0.30:
+                method, path, status = ("POST", "/api/v1/orders", 201)
+            else:
+                method, path, status = rng.choice(BENIGN_HTTP_PATHS)
+            event_type = "waf_inspection" if source == LogSourceType.WAF else "http_request"
+            action = "allow" if source == LogSourceType.WAF else method.lower()
         details = {
             "http_method": method,
             "uri_path": path,
@@ -438,22 +487,41 @@ def generate_baseline_event(
     elif source == LogSourceType.DB_AUDIT:
         typical = set(actor.behavior.typical_actions)
         priv = actor.behavior.privilege_level
-        if priv == "admin" or "db_maintenance" in typical:
-            db_pool = BENIGN_DB_QUERIES_READ + BENIGN_DB_QUERIES_WRITE + BENIGN_DB_QUERIES_ADMIN
-        elif priv == "system":
-            db_pool = BENIGN_DB_QUERIES_READ + BENIGN_DB_QUERIES_WRITE
+        if (
+            not actor.is_threat
+            and actor.category == ActorCategory.PRIVILEGED_ADMIN
+            and rng.random() < 0.12
+        ):
+            op, table, sql = ("SELECT", "orders", "SELECT region, COUNT(*) FROM orders GROUP BY region;")
+            event_type = "database_query"
+            action = "select"
+            severity = Severity.LOW
+            labels["is_benign_anomaly"] = True
+            labels["anomaly_reason"] = "scheduled_admin_report"
+            details = {
+                "database": "prod_core",
+                "table": table,
+                "sql_statement": sql,
+                "rows_returned": rng.randint(15000, 45000),
+                "duration_ms": rng.randint(350, 1200),
+            }
         else:
-            db_pool = BENIGN_DB_QUERIES_READ
-        op, table, sql = rng.choice(db_pool)
-        event_type = "database_query"
-        action = op.lower()
-        details = {
-            "database": "prod_core",
-            "table": table,
-            "sql_statement": sql,
-            "rows_returned": rng.randint(1, 50) if op == "SELECT" else 1,
-            "duration_ms": rng.randint(2, 85),
-        }
+            if priv == "admin" or "db_maintenance" in typical:
+                db_pool = BENIGN_DB_QUERIES_READ + BENIGN_DB_QUERIES_WRITE + BENIGN_DB_QUERIES_ADMIN
+            elif priv == "system":
+                db_pool = BENIGN_DB_QUERIES_READ + BENIGN_DB_QUERIES_WRITE
+            else:
+                db_pool = BENIGN_DB_QUERIES_READ
+            op, table, sql = rng.choice(db_pool)
+            event_type = "database_query"
+            action = op.lower()
+            details = {
+                "database": "prod_core",
+                "table": table,
+                "sql_statement": sql,
+                "rows_returned": rng.randint(1, 50) if op == "SELECT" else 1,
+                "duration_ms": rng.randint(2, 85),
+            }
 
     elif source == LogSourceType.STORAGE_ACCESS:
         op = rng.choice(("GetObject", "PutObject", "ListBucket"))
@@ -517,5 +585,5 @@ def generate_baseline_event(
         edr_agent_id=edr_aid,
         details=enriched_details,
         correlation_id=correlation_id,
-        labels={"is_malicious": False},
+        labels=labels,
     )
