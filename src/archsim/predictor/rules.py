@@ -1,0 +1,361 @@
+"""Rule engine that predicts security actor cohorts and scales them from an ArchitectureSpec."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from archsim.catalog import (
+    ACTOR_DISPLAY_NAMES,
+    ATTACK_SCENARIOS,
+    SCALE_PRESET_TOTALS,
+    AttackScenarioSpec,
+)
+from archsim.models import (
+    ActorCategory,
+    ActorCohortPrediction,
+    ArchitectureSpec,
+    AssetType,
+    LogSourceType,
+    ScaleConfig,
+)
+
+
+@dataclass(frozen=True)
+class BaselineCohortRule:
+    category: ActorCategory
+    base_weight: float
+    trigger_assets: tuple[AssetType, ...]
+    preferred_log_sources: tuple[LogSourceType, ...]
+    rationale_template: str
+
+
+BASELINE_RULES: tuple[BaselineCohortRule, ...] = (
+    BaselineCohortRule(
+        category=ActorCategory.EXTERNAL_CUSTOMER,
+        base_weight=42.0,
+        trigger_assets=(
+            AssetType.WEB_APP,
+            AssetType.LOAD_BALANCER,
+            AssetType.API_GATEWAY,
+            AssetType.CDN,
+            AssetType.WAF,
+        ),
+        preferred_log_sources=(LogSourceType.WAF, LogSourceType.HTTP_ACCESS, LogSourceType.IDP_AUTH),
+        rationale_template="Public-facing edge/application components ({components}) serve authenticated external customers.",
+    ),
+    BaselineCohortRule(
+        category=ActorCategory.EXTERNAL_ANONYMOUS,
+        base_weight=18.0,
+        trigger_assets=(
+            AssetType.WAF,
+            AssetType.CDN,
+            AssetType.LOAD_BALANCER,
+            AssetType.WEB_APP,
+            AssetType.FIREWALL,
+            AssetType.DNS,
+        ),
+        preferred_log_sources=(LogSourceType.WAF, LogSourceType.HTTP_ACCESS, LogSourceType.FIREWALL, LogSourceType.DNS_QUERY),
+        rationale_template="Internet-exposed perimeter assets ({components}) receive unauthenticated visitors, bots, and crawlers.",
+    ),
+    BaselineCohortRule(
+        category=ActorCategory.INTERNAL_EMPLOYEE,
+        base_weight=22.0,
+        trigger_assets=(
+            AssetType.WORKSTATION,
+            AssetType.EDR,
+            AssetType.ACTIVE_DIRECTORY,
+            AssetType.IDP_SSO,
+            AssetType.VPN,
+            AssetType.EMAIL_GATEWAY,
+            AssetType.DLP,
+        ),
+        preferred_log_sources=(
+            LogSourceType.EDR_PROCESS,
+            LogSourceType.EDR_NETWORK,
+            LogSourceType.EDR_FILE,
+            LogSourceType.EDR_DNS,
+            LogSourceType.IDP_AUTH,
+            LogSourceType.VPN_AUTH,
+            LogSourceType.EMAIL_SECURITY,
+        ),
+        rationale_template="Corporate endpoint, identity, and collaboration stack ({components}) generates employee EDR/SSO/VPN/email telemetry.",
+    ),
+    BaselineCohortRule(
+        category=ActorCategory.INTERNAL_DEVELOPER,
+        base_weight=9.0,
+        trigger_assets=(
+            AssetType.KUBERNETES,
+            AssetType.MICROSERVICE,
+            AssetType.GIT_REPO,
+            AssetType.CICD,
+            AssetType.VM_SERVER,
+            AssetType.SERVERLESS,
+            AssetType.DATABASE,
+            AssetType.BASTION,
+        ),
+        preferred_log_sources=(
+            LogSourceType.EDR_PROCESS,
+            LogSourceType.IDP_AUTH,
+            LogSourceType.SSH_AUTH,
+            LogSourceType.K8S_AUDIT,
+            LogSourceType.CICD_AUDIT,
+            LogSourceType.VPN_AUTH,
+        ),
+        rationale_template="Engineering and runtime platforms ({components}) require developers accessing Git, CI/CD, K8s, and dev tools on EDR hosts.",
+    ),
+    BaselineCohortRule(
+        category=ActorCategory.PRIVILEGED_ADMIN,
+        base_weight=3.0,
+        trigger_assets=(
+            AssetType.IAM,
+            AssetType.BASTION,
+            AssetType.KUBERNETES,
+            AssetType.DATABASE,
+            AssetType.ACTIVE_DIRECTORY,
+            AssetType.SECRETS_MANAGER,
+            AssetType.FIREWALL,
+            AssetType.SIEM,
+            AssetType.EDR,
+        ),
+        preferred_log_sources=(
+            LogSourceType.IAM_AUDIT,
+            LogSourceType.CLOUD_AUDIT,
+            LogSourceType.SSH_AUTH,
+            LogSourceType.K8S_AUDIT,
+            LogSourceType.DB_AUDIT,
+            LogSourceType.IDP_AUTH,
+        ),
+        rationale_template="Privileged control-plane and infrastructure assets ({components}) require SRE, IAM, and DB administrators.",
+    ),
+    BaselineCohortRule(
+        category=ActorCategory.SERVICE_ACCOUNT,
+        base_weight=8.0,
+        trigger_assets=(
+            AssetType.MICROSERVICE,
+            AssetType.KUBERNETES,
+            AssetType.SERVERLESS,
+            AssetType.DATABASE,
+            AssetType.OBJECT_STORAGE,
+            AssetType.CACHE,
+            AssetType.SECRETS_MANAGER,
+            AssetType.DATA_WAREHOUSE,
+        ),
+        preferred_log_sources=(
+            LogSourceType.K8S_AUDIT,
+            LogSourceType.DB_AUDIT,
+            LogSourceType.STORAGE_ACCESS,
+            LogSourceType.CLOUD_AUDIT,
+            LogSourceType.IAM_AUDIT,
+            LogSourceType.HTTP_ACCESS,
+        ),
+        rationale_template="Backend workloads and data stores ({components}) communicate via machine identities and service accounts.",
+    ),
+    BaselineCohortRule(
+        category=ActorCategory.CICD_AUTOMATION,
+        base_weight=3.0,
+        trigger_assets=(AssetType.CICD, AssetType.GIT_REPO, AssetType.CONTAINER_REGISTRY),
+        preferred_log_sources=(LogSourceType.CICD_AUDIT, LogSourceType.CLOUD_AUDIT, LogSourceType.K8S_AUDIT, LogSourceType.IAM_AUDIT),
+        rationale_template="Delivery pipeline components ({components}) run automated build, push, and infrastructure deployment runners.",
+    ),
+    BaselineCohortRule(
+        category=ActorCategory.SECURITY_AGENT,
+        base_weight=2.5,
+        trigger_assets=(
+            AssetType.EDR,
+            AssetType.SIEM,
+            AssetType.WAF,
+            AssetType.FIREWALL,
+            AssetType.KUBERNETES,
+            AssetType.VM_SERVER,
+            AssetType.IAM,
+        ),
+        preferred_log_sources=(
+            LogSourceType.EDR_PROCESS,
+            LogSourceType.CLOUD_AUDIT,
+            LogSourceType.HTTP_ACCESS,
+            LogSourceType.FIREWALL,
+        ),
+        rationale_template="Security monitoring and compliance plane ({components}) emits vulnerability scanner, CSPM, and EDR sensor telemetry.",
+    ),
+    BaselineCohortRule(
+        category=ActorCategory.THIRD_PARTY_PARTNER,
+        base_weight=3.5,
+        trigger_assets=(AssetType.API_GATEWAY, AssetType.DATA_WAREHOUSE, AssetType.OBJECT_STORAGE),
+        preferred_log_sources=(LogSourceType.HTTP_ACCESS, LogSourceType.IAM_AUDIT, LogSourceType.STORAGE_ACCESS),
+        rationale_template="API and data integration boundaries ({components}) attract B2B partner API clients and external webhook callers.",
+    ),
+)
+
+
+def _apportion_counts(weights: dict[ActorCategory, float], total: int) -> dict[ActorCategory, int]:
+    if total <= 0 or not weights:
+        return {k: 0 for k in weights}
+
+    weight_sum = sum(weights.values())
+    if weight_sum <= 0:
+        return {k: 0 for k in weights}
+
+    raw = {k: (w / weight_sum) * total for k, w in weights.items()}
+    counts = {k: int(v) for k, v in raw.items()}
+
+    # Ensure every active cohort gets at least 1 actor when total allows it
+    if total >= len(weights):
+        for k in counts:
+            if counts[k] == 0:
+                counts[k] = 1
+
+    # Adjust difference using largest remainders
+    diff = total - sum(counts.values())
+    if diff > 0:
+        remainders = sorted(weights.keys(), key=lambda k: raw[k] - int(raw[k]), reverse=True)
+        for idx in range(diff):
+            counts[remainders[idx % len(remainders)]] += 1
+    elif diff < 0:
+        # Trim from the largest cohorts while keeping >= 1 where possible
+        for _ in range(-diff):
+            candidate = max(counts.keys(), key=lambda k: counts[k])
+            if counts[candidate] > 1:
+                counts[candidate] -= 1
+    return counts
+
+
+def select_attack_scenarios(spec: ArchitectureSpec, scale: ScaleConfig) -> list[AttackScenarioSpec]:
+    present_types = {c.type for c in spec.components}
+    if scale.attack_scenarios:
+        selected: list[AttackScenarioSpec] = []
+        for sc_id in scale.attack_scenarios:
+            if sc_id in ATTACK_SCENARIOS:
+                selected.append(ATTACK_SCENARIOS[sc_id])
+        return selected
+
+    matched: list[AttackScenarioSpec] = []
+    for scenario in ATTACK_SCENARIOS.values():
+        if any(a in present_types for a in scenario.required_any_assets):
+            matched.append(scenario)
+    return matched
+
+
+def predict_cohorts(spec: ArchitectureSpec, scale: ScaleConfig) -> list[ActorCohortPrediction]:
+    present_log_sources = set(spec.detected_log_sources)
+    by_type: dict[AssetType, list[str]] = {}
+    for comp in spec.components:
+        by_type.setdefault(comp.type, []).append(comp.id)
+
+    # 1. Match baseline cohorts
+    matched_baseline: dict[ActorCategory, tuple[BaselineCohortRule, list[str]]] = {}
+    for rule in BASELINE_RULES:
+        triggers: list[str] = []
+        for asset in rule.trigger_assets:
+            triggers.extend(by_type.get(asset, []))
+        if triggers:
+            matched_baseline[rule.category] = (rule, triggers)
+
+    # Fallback if architecture was very minimal/empty
+    if not matched_baseline:
+        fallback_rule = BASELINE_RULES[2]  # internal_employee
+        matched_baseline[fallback_rule.category] = (fallback_rule, [c.id for c in spec.components] or ["default"])
+
+    # 2. Match threat cohorts
+    active_scenarios = select_attack_scenarios(spec, scale) if scale.threat_ratio > 0 else []
+    threat_by_category: dict[ActorCategory, AttackScenarioSpec] = {}
+    for sc in active_scenarios:
+        threat_by_category[sc.actor_category] = sc
+
+    # Also allow explicit threat category overrides even when threat_ratio == 0
+    for cat, override_count in scale.category_overrides.items():
+        if override_count > 0 and ACTOR_DISPLAY_NAMES[cat][1].value == "threat":
+            if cat not in threat_by_category:
+                for sc in ATTACK_SCENARIOS.values():
+                    if sc.actor_category == cat:
+                        threat_by_category[cat] = sc
+                        break
+
+    # 3. Determine total scale
+    base_total = scale.total_actors if scale.total_actors is not None else SCALE_PRESET_TOTALS[scale.preset]
+    scaled_total = max(1, int(round(base_total * scale.scale_multiplier)))
+
+    # Separate fixed overrides from proportional pools
+    overrides = dict(scale.category_overrides)
+    threat_budget = int(round(scaled_total * scale.threat_ratio)) if threat_by_category else 0
+    if threat_by_category and scale.threat_ratio > 0:
+        threat_budget = max(len(threat_by_category), threat_budget)
+    baseline_budget = max(1, scaled_total - threat_budget)
+
+    baseline_weights = {
+        cat: rule.base_weight
+        for cat, (rule, _) in matched_baseline.items()
+        if cat not in overrides
+    }
+    remaining_baseline = max(
+        0,
+        baseline_budget - sum(v for k, v in overrides.items() if k in matched_baseline),
+    )
+    baseline_counts = _apportion_counts(baseline_weights, remaining_baseline)
+    for cat in matched_baseline:
+        if cat in overrides:
+            baseline_counts[cat] = overrides[cat]
+
+    threat_weights = {cat: 1.0 for cat in threat_by_category if cat not in overrides}
+    remaining_threat = max(
+        0,
+        threat_budget - sum(v for k, v in overrides.items() if k in threat_by_category),
+    )
+    threat_counts = _apportion_counts(threat_weights, remaining_threat)
+    for cat in threat_by_category:
+        if cat in overrides:
+            threat_counts[cat] = overrides[cat]
+
+    # Build final cohort list
+    grand_total = sum(v for v in baseline_counts.values() if v > 0) + sum(
+        v for v in threat_counts.values() if v > 0
+    )
+    grand_total = max(1, grand_total)
+
+    cohorts: list[ActorCohortPrediction] = []
+    for cat, (rule, triggers) in matched_baseline.items():
+        count = baseline_counts.get(cat, 0)
+        if count <= 0:
+            continue
+        display_name, nature = ACTOR_DISPLAY_NAMES[cat]
+        expected_sources = [s for s in rule.preferred_log_sources if s in present_log_sources]
+        if not expected_sources:
+            expected_sources = list(rule.preferred_log_sources[:2])
+        cohorts.append(
+            ActorCohortPrediction(
+                category=cat,
+                nature=nature,
+                display_name=display_name,
+                count=count,
+                ratio=round(count / grand_total, 4),
+                rationale=rule.rationale_template.format(components=", ".join(triggers[:5])),
+                triggering_components=triggers,
+                expected_log_sources=expected_sources,
+                is_threat=False,
+            )
+        )
+
+    for cat, scenario in threat_by_category.items():
+        count = threat_counts.get(cat, 0)
+        if count <= 0:
+            continue
+        display_name, nature = ACTOR_DISPLAY_NAMES[cat]
+        triggers = [c.id for c in spec.components if c.type in scenario.required_any_assets]
+        expected_sources = [s for s in scenario.required_log_sources if s in present_log_sources]
+        if not expected_sources:
+            expected_sources = list(scenario.required_log_sources)
+        cohorts.append(
+            ActorCohortPrediction(
+                category=cat,
+                nature=nature,
+                display_name=display_name,
+                count=count,
+                ratio=round(count / grand_total, 4),
+                rationale=f"Attack scenario '{scenario.name}' applies to assets ({', '.join(triggers[:5]) or 'architecture'}).",
+                triggering_components=triggers,
+                expected_log_sources=expected_sources,
+                is_threat=True,
+                mitre_techniques=list(scenario.mitre_techniques),
+            )
+        )
+
+    return cohorts

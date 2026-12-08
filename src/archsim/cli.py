@@ -1,0 +1,235 @@
+"""Command-line interface for archsim."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Optional
+
+import typer
+import uvicorn
+from rich.console import Console
+from rich.table import Table
+
+from archsim.catalog import ATTACK_SCENARIOS, SCALE_PRESET_TOTALS
+from archsim.exporters import ExportFormat, export_events, export_extension
+from archsim.models import ActorCategory, ArchitectureSpec, ScaleConfig, ScalePreset
+from archsim.parsers import InputFormat, parse_architecture_path, parse_architecture_text
+from archsim.predictor import predict_actors
+from archsim.simulator import simulate_telemetry
+
+app = typer.Typer(
+    name="archsim",
+    help="Predict mock security actors (external, internal EDR, admins, workloads, threats) from infrastructure architectures and generate security logs.",
+    no_args_is_help=True,
+)
+console = Console()
+
+
+def _load_spec(source: Optional[str], text: Optional[str], fmt: InputFormat) -> ArchitectureSpec:
+    if text:
+        return parse_architecture_text(text, fmt=fmt)
+    if source:
+        p = Path(source)
+        if p.exists():
+            return parse_architecture_path(p, fmt=fmt)
+        # Treat non-existent source string as inline natural language description
+        return parse_architecture_text(source, fmt=fmt)
+    raise typer.BadParameter("Provide either a file/directory path or --text.")
+
+
+def _parse_overrides(overrides: list[str]) -> dict[ActorCategory, int]:
+    result: dict[ActorCategory, int] = {}
+    for item in overrides:
+        if "=" not in item:
+            raise typer.BadParameter(f"Invalid override '{item}'. Expected format: category=count")
+        raw_cat, raw_val = item.split("=", 1)
+        try:
+            cat = ActorCategory(raw_cat.strip())
+            val = int(raw_val.strip())
+            if val < 0:
+                raise ValueError("count must be >= 0")
+        except ValueError as exc:
+            raise typer.BadParameter(f"Invalid override '{item}': {exc}") from exc
+        result[cat] = val
+    return result
+
+
+@app.command("parse")
+def cmd_parse(
+    source: Optional[str] = typer.Argument(None, help="Path to topology YAML/JSON, .tf file/dir, K8s YAML, or inline text."),
+    text: Optional[str] = typer.Option(None, "--text", "-t", help="Inline architecture description."),
+    fmt: InputFormat = typer.Option("auto", "--format", "-f", help="auto|topology|terraform|kubernetes|natural_language"),
+    json_out: bool = typer.Option(False, "--json", help="Print normalized ArchitectureSpec as JSON."),
+) -> None:
+    """Parse an infrastructure architecture and inspect components & detected security log sources."""
+    spec = _load_spec(source, text, fmt)
+    if json_out:
+        typer.echo(spec.model_dump_json(indent=2))
+        return
+
+    console.print(f"[bold cyan]Architecture:[/bold cyan] {spec.name} ([dim]{spec.source_format}[/dim])")
+    table = Table(title=f"Parsed Components ({len(spec.components)})")
+    table.add_column("ID", style="cyan")
+    table.add_column("Type", style="green")
+    table.add_column("Zone")
+    table.add_column("Exposure")
+    table.add_column("Vendor")
+    table.add_column("Log Sources", style="yellow")
+    for comp in spec.components:
+        table.add_row(
+            comp.id,
+            comp.type.value,
+            comp.zone.value,
+            comp.exposure,
+            comp.vendor,
+            ", ".join(ls.value for ls in comp.log_sources),
+        )
+    console.print(table)
+    console.print(
+        f"[bold]Detected Log Sources ({len(spec.detected_log_sources)}):[/bold] "
+        + ", ".join(ls.value for ls in spec.detected_log_sources)
+    )
+    for w in spec.warnings:
+        console.print(f"[yellow]Warning:[/yellow] {w}")
+
+
+@app.command("predict")
+def cmd_predict(
+    source: Optional[str] = typer.Argument(None, help="Architecture file/dir path or inline text."),
+    text: Optional[str] = typer.Option(None, "--text", "-t", help="Inline architecture description."),
+    fmt: InputFormat = typer.Option("auto", "--input-format", help="Input format."),
+    scale: ScalePreset = typer.Option(ScalePreset.SMALL, "--scale", "-s", help="tiny|startup|small|medium|enterprise"),
+    total_actors: Optional[int] = typer.Option(None, "--total-actors", "-n", help="Exact total mock actor count."),
+    multiplier: float = typer.Option(1.0, "--multiplier", "-m", help="Scale multiplier."),
+    threat_ratio: float = typer.Option(0.05, "--threat-ratio", help="Fraction of threat/compromised actors (0.0-0.5)."),
+    scenario: list[str] = typer.Option([], "--scenario", help="Specific MITRE attack scenario IDs (repeatable)."),
+    override: list[str] = typer.Option([], "--override", help="Override category count, e.g. internal_employee=200."),
+    seed: int = typer.Option(42, "--seed", help="Random seed for reproducibility."),
+    out: Optional[Path] = typer.Option(None, "--out", "-o", help="Write full PredictionResult JSON to file."),
+) -> None:
+    """Predict security actor cohorts and materialize mock user/endpoint/workload personas."""
+    spec = _load_spec(source, text, fmt)
+    cfg = ScaleConfig(
+        preset=scale,
+        total_actors=total_actors,
+        scale_multiplier=multiplier,
+        category_overrides=_parse_overrides(override),
+        threat_ratio=threat_ratio,
+        attack_scenarios=scenario,
+        seed=seed,
+    )
+    pred = predict_actors(spec, cfg)
+
+    table = Table(title=f"Predicted Security Actors — {spec.name} (Total: {pred.total_actors})")
+    table.add_column("Category", style="cyan")
+    table.add_column("Nature")
+    table.add_column("Count", justify="right", style="bold")
+    table.add_column("Share", justify="right")
+    table.add_column("Log Sources", style="yellow")
+    table.add_column("MITRE", style="red")
+    for c in pred.cohorts:
+        table.add_row(
+            c.category.value,
+            c.nature.value,
+            str(c.count),
+            f"{c.ratio * 100:.1f}%",
+            ", ".join(ls.value for ls in c.expected_log_sources[:4]),
+            ", ".join(c.mitre_techniques) if c.mitre_techniques else "-",
+        )
+    console.print(table)
+
+    if out:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(pred.model_dump_json(indent=2), encoding="utf-8")
+        console.print(f"[green]Saved prediction & {len(pred.actors)} mock actors to {out}[/green]")
+
+
+@app.command("generate")
+def cmd_generate(
+    source: Optional[str] = typer.Argument(None, help="Architecture file/dir path or inline text."),
+    text: Optional[str] = typer.Option(None, "--text", "-t", help="Inline architecture description."),
+    input_fmt: InputFormat = typer.Option("auto", "--input-format", help="Input format."),
+    scale: ScalePreset = typer.Option(ScalePreset.TINY, "--scale", "-s", help="tiny|startup|small|medium|enterprise"),
+    total_actors: Optional[int] = typer.Option(None, "--total-actors", "-n", help="Exact total mock actor count."),
+    multiplier: float = typer.Option(1.0, "--multiplier", "-m", help="Scale multiplier."),
+    threat_ratio: float = typer.Option(0.08, "--threat-ratio", help="Fraction of threat/compromised actors."),
+    scenario: list[str] = typer.Option([], "--scenario", help="Specific MITRE attack scenario IDs."),
+    override: list[str] = typer.Option([], "--override", help="Override category count, e.g. internal_employee=50."),
+    duration: int = typer.Option(60, "--duration", "-d", help="Simulation time window in minutes."),
+    events_per_actor: float = typer.Option(6.0, "--events-per-actor", help="Average baseline events per actor."),
+    export_fmt: ExportFormat = typer.Option("ndjson", "--format", "-f", help="json|ndjson|ocsf|syslog|cef"),
+    strip_labels: bool = typer.Option(False, "--strip-labels", help="Omit ground-truth malicious/MITRE labels from exported logs."),
+    seed: int = typer.Option(42, "--seed", help="Random seed."),
+    out_dir: Path = typer.Option(Path("./archsim_output"), "--out", "-o", help="Output directory for generated dataset."),
+) -> None:
+    """Run full pipeline: parse -> predict mock actors -> simulate telemetry -> export logs."""
+    spec = _load_spec(source, text, input_fmt)
+    cfg = ScaleConfig(
+        preset=scale,
+        total_actors=total_actors,
+        scale_multiplier=multiplier,
+        category_overrides=_parse_overrides(override),
+        threat_ratio=threat_ratio,
+        attack_scenarios=scenario,
+        duration_minutes=duration,
+        events_per_actor=events_per_actor,
+        seed=seed,
+    )
+    sim = simulate_telemetry(spec, cfg)
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "architecture.json").write_text(spec.model_dump_json(indent=2), encoding="utf-8")
+    (out_dir / "actors.json").write_text(sim.prediction.model_dump_json(indent=2), encoding="utf-8")
+    (out_dir / "summary.json").write_text(sim.summary.model_dump_json(indent=2), encoding="utf-8")
+
+    events_file = out_dir / f"events{export_extension(export_fmt)}"
+    rendered = export_events(sim.events, fmt=export_fmt, strip_labels=strip_labels)
+    events_file.write_text(rendered, encoding="utf-8")
+
+    console.print(f"[bold green]Simulation complete![/bold green] Output written to [cyan]{out_dir.resolve()}[/cyan]")
+    console.print(
+        f"Actors: [bold]{sim.summary.total_actors}[/bold] (Threat: [red]{sim.summary.threat_actors}[/red]) | "
+        f"Events: [bold]{sim.summary.total_events}[/bold] "
+        f"(Benign: {sim.summary.benign_events}, Malicious: [red]{sim.summary.malicious_events}[/red])"
+    )
+    if sim.summary.mitre_technique_counts:
+        console.print(
+            "[bold]MITRE ATT&CK Coverage:[/bold] "
+            + ", ".join(f"{k}({v})" for k, v in sim.summary.mitre_technique_counts.items())
+        )
+    console.print(f"Telemetry file: [yellow]{events_file}[/yellow] ({export_fmt})")
+
+
+@app.command("catalog")
+def cmd_catalog() -> None:
+    """Display available scale presets and MITRE ATT&CK threat scenarios."""
+    preset_table = Table(title="Scale Presets")
+    preset_table.add_column("Preset", style="cyan")
+    preset_table.add_column("Default Total Actors", justify="right", style="bold")
+    for p, cnt in SCALE_PRESET_TOTALS.items():
+        preset_table.add_row(p.value, str(cnt))
+    console.print(preset_table)
+
+    sc_table = Table(title="Built-in MITRE ATT&CK Threat Scenarios")
+    sc_table.add_column("Scenario ID", style="cyan")
+    sc_table.add_column("Actor Category", style="yellow")
+    sc_table.add_column("MITRE Techniques", style="red")
+    sc_table.add_column("Description")
+    for sc in ATTACK_SCENARIOS.values():
+        sc_table.add_row(sc.id, sc.actor_category.value, ", ".join(sc.mitre_techniques), sc.name)
+    console.print(sc_table)
+
+
+@app.command("serve")
+def cmd_serve(
+    host: str = typer.Option("127.0.0.1", "--host", help="Bind host."),
+    port: int = typer.Option(8000, "--port", "-p", help="Bind port."),
+) -> None:
+    """Launch the archsim FastAPI REST server."""
+    console.print(f"[bold green]Starting archsim API server[/bold green] at http://{host}:{port} (Docs: /docs)")
+    uvicorn.run("archsim.api.app:app", host=host, port=port, reload=False)
+
+
+if __name__ == "__main__":
+    app()

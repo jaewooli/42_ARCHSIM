@@ -1,0 +1,99 @@
+name: "Enterprise Cloud SaaS + Corporate EDR"
+description: "Public AWS SaaS architecture with corporate endpoints monitored by CrowdStrike EDR, Okta SSO, VPN, Bastion, EKS, RDS, S3, and GitHub Actions."
+environments:
+  - production
+components:
+  - id: edge_waf
+    name: "AWS WAFv2"
+    type: waf
+    vendor: aws_waf
+    exposure: public
+  - id: public_alb
+    name: "Production Application Load Balancer"
+    type: load_balancer
+    vendor: aws_alb
+    exposure: public
+  - id: api_gw
+    name: "Partner & Mobile API Gateway"
+    type: api_gateway
+    vendor: aws_apigw
+    exposure: public
+  - id: prod_eks
+    name: "Production EKS Cluster"
+    type: kubernetes
+    vendor: aws_eks
+    exposure: internal
+  - id: prod_rds
+    name: "Customer PostgreSQL RDS"
+    type: database
+    vendor: aws_rds
+    exposure: restricted
+  - id: prod_s3
+    name: "Sensitive Exports S3 Bucket"
+    type: object_storage
+    vendor: aws_s3
+    exposure: restricted
+  - id: corp_okta
+    name: "Okta Enterprise SSO"
+    type: idp_sso
+    vendor: okta
+    exposure: public
+  - id: aws_iam
+    name: "AWS IAM Control Plane"
+    type: iam
+    vendor: aws_iam
+    exposure: restricted
+  - id: corp_edr
+    name: "CrowdStrike Falcon EDR"
+    type: edr
+    vendor: crowdstrike_falcon
+    exposure: internal
+  - id: corp_email
+    name: "Proofpoint Email Security"
+    type: email_gateway
+    vendor: proofpoint
+    exposure: public
+  - id: corp_vpn
+    name: "GlobalProtect Remote VPN"
+    type: vpn
+    vendor: paloalto_globalprotect
+    exposure: public
+  - id: mgmt_bastion
+    name: "Production SSH Bastion"
+    type: bastion
+    vendor: openssh
+    exposure: restricted
+  - id: gh_actions
+    name: "GitHub Actions CI/CD"
+    type: cicd
+    vendor: github_actions
+    exposure: restricted
+  - id: vault_secrets
+    name: "HashiCorp Vault"
+    type: secrets_manager
+    vendor: hashicorp_vault
+    exposure: restricted
+  - id: secops_siem
+    name: "Splunk Enterprise SIEM"
+    type: siem
+    vendor: splunk
+    exposure: restricted
+edges:
+  - source: edge_waf
+    target: public_alb
+    protocol: https
+  - source: public_alb
+    target: prod_eks
+    protocol: https
+  - source: prod_eks
+    target: prod_rds
+    protocol: tcp/5432
+  - source: prod_eks
+    target: prod_s3
+    protocol: https
+  - source: mgmt_bastion
+    target: prod_eks
+    protocol: ssh
+  - source: gh_actions
+    target: prod_eks
+    protocol: https

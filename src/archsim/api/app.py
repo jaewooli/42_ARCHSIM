@@ -1,0 +1,146 @@
+"""FastAPI REST API for archsim."""
+
+from __future__ import annotations
+
+from typing import Any, Optional
+
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel, Field
+
+from archsim import __version__
+from archsim.catalog import ACTOR_DISPLAY_NAMES, ASSET_CATALOG, ATTACK_SCENARIOS, SCALE_PRESET_TOTALS
+from archsim.exporters import ExportFormat, export_events
+from archsim.exporters.ocsf import to_ocsf_record
+from archsim.models import ArchitectureSpec, ScaleConfig
+from archsim.parsers import InputFormat, parse_architecture_text
+from archsim.predictor import predict_actors
+from archsim.simulator import simulate_telemetry
+
+app = FastAPI(
+    title="archsim — Infrastructure Security Actor & Telemetry Engine",
+    version=__version__,
+    description=(
+        "Predicts all security-log-producing actors (external users, corporate EDR endpoints, "
+        "developers, privileged admins, service accounts, CI/CD runners, and threat actors) "
+        "from infrastructure architectures and generates multi-format security telemetry."
+    ),
+)
+
+
+class ParseRequest(BaseModel):
+    content: str = Field(..., description="YAML topology, Terraform HCL, Kubernetes YAML, or natural language text.")
+    format: InputFormat = "auto"
+    name: Optional[str] = None
+
+
+class PredictRequest(BaseModel):
+    content: Optional[str] = None
+    format: InputFormat = "auto"
+    architecture: Optional[ArchitectureSpec] = None
+    scale: ScaleConfig = Field(default_factory=ScaleConfig)
+    include_actors: bool = True
+    actor_limit: int = Field(default=500, ge=1, le=10000)
+
+
+class SimulateRequest(BaseModel):
+    content: Optional[str] = None
+    format: InputFormat = "auto"
+    architecture: Optional[ArchitectureSpec] = None
+    scale: ScaleConfig = Field(default_factory=ScaleConfig)
+    export_format: ExportFormat = "json"
+    strip_labels: bool = False
+    max_events_returned: int = Field(default=1000, ge=1, le=20000)
+
+
+def _resolve_spec(req: PredictRequest | SimulateRequest) -> ArchitectureSpec:
+    if req.architecture is not None:
+        return req.architecture
+    if req.content:
+        return parse_architecture_text(req.content, fmt=req.format)
+    raise HTTPException(status_code=400, detail="Provide either 'content' or 'architecture'.")
+
+
+@app.get("/health")
+def health() -> dict[str, str]:
+    return {"status": "ok", "version": __version__}
+
+
+@app.get("/api/v1/catalog")
+def get_catalog() -> dict[str, Any]:
+    return {
+        "asset_types": {
+            k.value: {
+                "default_zone": v.default_zone.value,
+                "default_exposure": v.default_exposure,
+                "default_vendor": v.default_vendor,
+                "log_sources": [ls.value for ls in v.log_sources],
+            }
+            for k, v in ASSET_CATALOG.items()
+        },
+        "actor_categories": {
+            k.value: {"display_name": name, "nature": nature.value}
+            for k, (name, nature) in ACTOR_DISPLAY_NAMES.items()
+        },
+        "scale_presets": {k.value: v for k, v in SCALE_PRESET_TOTALS.items()},
+        "attack_scenarios": {
+            k: {
+                "name": sc.name,
+                "description": sc.description,
+                "actor_category": sc.actor_category.value,
+                "mitre_tactics": list(sc.mitre_tactics),
+                "mitre_techniques": list(sc.mitre_techniques),
+            }
+            for k, sc in ATTACK_SCENARIOS.items()
+        },
+    }
+
+
+@app.post("/api/v1/parse", response_model=ArchitectureSpec)
+def api_parse(req: ParseRequest) -> ArchitectureSpec:
+    try:
+        return parse_architecture_text(req.content, fmt=req.format, name=req.name)
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.post("/api/v1/predict")
+def api_predict(req: PredictRequest) -> dict[str, Any]:
+    spec = _resolve_spec(req)
+    result = predict_actors(spec, req.scale)
+    payload = result.model_dump(mode="json")
+    if not req.include_actors:
+        payload["actors"] = []
+    elif len(payload["actors"]) > req.actor_limit:
+        payload["actors"] = payload["actors"][: req.actor_limit]
+        payload["actors_truncated"] = True
+    return payload
+
+
+@app.post("/api/v1/simulate")
+def api_simulate(req: SimulateRequest) -> dict[str, Any]:
+    spec = _resolve_spec(req)
+    sim = simulate_telemetry(spec, req.scale)
+    events_slice = sim.events[: req.max_events_returned]
+
+    response: dict[str, Any] = {
+        "summary": sim.summary.model_dump(mode="json"),
+        "cohorts": [c.model_dump(mode="json") for c in sim.prediction.cohorts],
+        "export_format": req.export_format,
+        "events_returned": len(events_slice),
+        "events_truncated": len(sim.events) > len(events_slice),
+    }
+
+    if req.export_format == "json":
+        events_json = []
+        for e in events_slice:
+            d = e.model_dump(mode="json")
+            if req.strip_labels:
+                d.pop("labels", None)
+            events_json.append(d)
+        response["events"] = events_json
+    elif req.export_format == "ocsf":
+        response["events"] = [to_ocsf_record(e, strip_labels=req.strip_labels) for e in events_slice]
+    else:
+        response["raw_output"] = export_events(events_slice, fmt=req.export_format, strip_labels=req.strip_labels)
+
+    return response

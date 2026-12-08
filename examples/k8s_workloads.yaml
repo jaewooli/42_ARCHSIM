@@ -1,0 +1,53 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: public-gateway
+  namespace: production
+spec:
+  rules:
+    - host: app.example.com
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: payments-api
+  namespace: production
+spec:
+  replicas: 4
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: postgres-primary
+  namespace: data
+spec:
+  replicas: 2
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: falco-edr-sensor
+  namespace: security
+spec:
+  selector: {}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: payments-workload-sa
+  namespace: production
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: db-credentials
+  namespace: production
+type: Opaque
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: restrict-db-egress
+  namespace: production
+spec:
+  podSelector: {}

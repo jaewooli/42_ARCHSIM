@@ -1,0 +1,94 @@
+"""Time-series security telemetry simulation engine."""
+
+from __future__ import annotations
+
+import random
+from collections import Counter
+from datetime import datetime, timedelta, timezone
+
+from archsim.models import (
+    ArchitectureSpec,
+    LogSourceType,
+    PredictionResult,
+    ScaleConfig,
+    SecurityEvent,
+    SimulationResult,
+    SimulationSummary,
+)
+from archsim.predictor import predict_actors
+from archsim.simulator.baseline import generate_baseline_event
+from archsim.simulator.threats import generate_threat_chain
+
+
+def simulate_telemetry(
+    spec: ArchitectureSpec,
+    scale: ScaleConfig | None = None,
+    prediction: PredictionResult | None = None,
+) -> SimulationResult:
+    cfg = scale or (prediction.scale_config if prediction else ScaleConfig())
+    pred = prediction or predict_actors(spec, cfg)
+    rng = random.Random(cfg.seed + 1000)
+
+    start_dt = cfg.start_time or datetime.now(timezone.utc).replace(microsecond=0) - timedelta(minutes=cfg.duration_minutes)
+    if start_dt.tzinfo is None:
+        start_dt = start_dt.replace(tzinfo=timezone.utc)
+    window_sec = max(60, cfg.duration_minutes * 60)
+
+    events: list[SecurityEvent] = []
+    activity_mult = {"low": 0.6, "medium": 1.0, "high": 1.6, "burst": 1.2}
+    fallback_sources = spec.detected_log_sources or [LogSourceType.HTTP_ACCESS, LogSourceType.IDP_AUTH]
+
+    for actor in pred.actors:
+        sources = actor.log_sources or fallback_sources
+        if actor.is_threat:
+            # Generate 1-2 background normal events for compromised/insider actors to blend in
+            if actor.endpoint is not None:
+                for seq in range(2):
+                    offset = rng.randint(0, max(1, window_sec // 3))
+                    ts = start_dt + timedelta(seconds=offset)
+                    events.append(generate_baseline_event(rng, spec, actor, rng.choice(sources), ts, seq))
+            # Generate correlated multi-step attack chain
+            chain_offset = rng.randint(0, max(1, window_sec - 360))
+            chain_ts = start_dt + timedelta(seconds=chain_offset)
+            events.extend(generate_threat_chain(rng, spec, actor, chain_ts))
+        else:
+            mult = activity_mult.get(actor.behavior.activity_level, 1.0)
+            mean_count = max(1.0, cfg.events_per_actor * mult)
+            # Poisson-like discrete draw around mean_count
+            low = max(1, int(mean_count * 0.5))
+            high = max(low + 1, int(mean_count * 1.5))
+            num_events = rng.randint(low, high)
+            for seq in range(num_events):
+                offset = rng.randint(0, window_sec)
+                ts = start_dt + timedelta(seconds=offset)
+                src = rng.choice(sources)
+                events.append(generate_baseline_event(rng, spec, actor, src, ts, seq))
+
+    events.sort(key=lambda e: e.timestamp)
+
+    by_source = Counter(e.log_source.value for e in events)
+    by_cat = Counter(e.actor_category.value for e in events)
+    by_sev = Counter(e.severity.value for e in events)
+    mitre_counts = Counter(
+        e.labels["mitre_technique"]
+        for e in events
+        if e.labels.get("is_malicious") and e.labels.get("mitre_technique")
+    )
+    malicious_count = sum(1 for e in events if e.labels.get("is_malicious"))
+
+    summary = SimulationSummary(
+        architecture_name=spec.name,
+        total_actors=pred.total_actors,
+        threat_actors=pred.threat_actors,
+        total_events=len(events),
+        malicious_events=malicious_count,
+        benign_events=len(events) - malicious_count,
+        events_by_log_source=dict(sorted(by_source.items())),
+        events_by_actor_category=dict(sorted(by_cat.items())),
+        events_by_severity=dict(sorted(by_sev.items())),
+        mitre_technique_counts=dict(sorted(mitre_counts.items())),
+        time_range_start=events[0].timestamp if events else start_dt,
+        time_range_end=events[-1].timestamp if events else start_dt,
+    )
+
+    return SimulationResult(prediction=pred, summary=summary, events=events)
