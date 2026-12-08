@@ -101,3 +101,76 @@ def test_syslog_preserves_edr_primary_fields_with_os_metadata():
 
     assert "command_line=" in to_syslog_line(proc_ev)
     assert "file_path=" in to_syslog_line(file_ev)
+
+
+def test_phishing_chain_dynamic_pid_tree_and_os_branching():
+    from archsim.simulator.threats import generate_threat_chain
+
+    spec = parse_architecture_text(
+        "components:\n  - id: email\n    type: email_gateway\n  - id: corp_edr\n    type: edr\n",
+        fmt="topology",
+    )
+    now = datetime(2026, 12, 8, 12, 0, tzinfo=timezone.utc)
+
+    win1 = _make_os_actor("windows", "Windows 11 23H2", "standard").model_copy(
+        update={"actor_id": "comp_win_1", "is_threat": True, "assigned_scenario": "phishing_edr_c2"}
+    )
+    win2 = _make_os_actor("windows", "Windows 11 23H2", "standard").model_copy(
+        update={"actor_id": "comp_win_2", "is_threat": True, "assigned_scenario": "phishing_edr_c2"}
+    )
+    chain_w1 = generate_threat_chain(random.Random(101), spec, win1, now)
+    chain_w2 = generate_threat_chain(random.Random(202), spec, win2, now)
+
+    procs_w1 = [e for e in chain_w1 if e.log_source == LogSourceType.EDR_PROCESS]
+    procs_w2 = [e for e in chain_w2 if e.log_source == LogSourceType.EDR_PROCESS]
+    assert len(procs_w1) == 3 and len(procs_w2) == 3
+    # No hardcoded static PIDs (8412, 4120, 8590) and distinct PIDs across actors
+    assert procs_w1[0].details["pid"] != procs_w2[0].details["pid"]
+    assert procs_w1[0].details["pid"] != 8412
+    # Linked PID/PPID tree within chain
+    assert procs_w1[1].details["ppid"] == procs_w1[0].details["pid"]
+    assert procs_w1[2].details["ppid"] == procs_w1[0].details["pid"]
+
+    for os_type, os_ver in (("macos", "macOS 14.6"), ("linux", "Ubuntu 24.04 LTS")):
+        actor = _make_os_actor(os_type, os_ver, "standard").model_copy(
+            update={"actor_id": f"comp_{os_type}", "is_threat": True, "assigned_scenario": "phishing_edr_c2"}
+        )
+        chain = generate_threat_chain(random.Random(303), spec, actor, now)
+        edr_events = [e for e in chain if e.log_source.value.startswith("edr_")]
+        assert len(edr_events) == 5
+        for ev in edr_events:
+            assert ev.details["os_type"] == os_type
+            assert ev.details["os_version"] == os_ver
+            assert ev.details["mac_address"] == "aa:bb:cc:dd:ee:01"
+            assert ".exe" not in str(ev.details.get("process_name", "")).lower()
+            assert "powershell" not in str(ev.details.get("command_line", "")).lower()
+            assert "C:\\" not in str(ev.details.get("command_line", ""))
+            assert ev.details.get("target_process") != "lsass.exe"
+        procs = [e for e in edr_events if e.log_source == LogSourceType.EDR_PROCESS]
+        assert procs[1].details["ppid"] == procs[0].details["pid"]
+        assert procs[2].details["ppid"] == procs[0].details["pid"]
+
+
+def test_insider_exfil_file_path_matches_endpoint_os():
+    from archsim.simulator.threats import generate_threat_chain
+
+    spec = parse_architecture_text(
+        "components:\n  - id: idp\n    type: idp_sso\n  - id: iam\n    type: iam\n"
+        "  - id: db\n    type: database\n  - id: s3\n    type: object_storage\n  - id: edr\n    type: edr\n",
+        fmt="topology",
+    )
+    now = datetime(2026, 12, 8, 20, 0, tzinfo=timezone.utc)
+
+    for os_type, os_ver, expected_prefix in (
+        ("macos", "macOS 14.6", "/Users/user.macos/Downloads/"),
+        ("linux", "Ubuntu 24.04 LTS", "/home/user.linux/tmp/"),
+        ("windows", "Windows 11 23H2", "C:\\Users\\user.windows\\Downloads\\"),
+    ):
+        actor = _make_os_actor(os_type, os_ver, "elevated").model_copy(
+            update={"actor_id": f"ins_{os_type}", "is_threat": True, "assigned_scenario": "insider_data_exfiltration"}
+        )
+        chain = generate_threat_chain(random.Random(55), spec, actor, now)
+        edr_file = next(e for e in chain if e.log_source == LogSourceType.EDR_FILE)
+        assert edr_file.details["file_path"].startswith(expected_prefix)
+        assert edr_file.details["os_version"] == os_ver
+        assert edr_file.details["mac_address"] == "aa:bb:cc:dd:ee:01"
