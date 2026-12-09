@@ -137,7 +137,11 @@ def cmd_predict(
         attack_scenarios=scenario,
         seed=seed,
     )
-    pred = predict_actors(spec, cfg)
+    try:
+        pred = predict_actors(spec, cfg, use_llm=use_llm, allow_fallback=not strict_llm)
+    except LLMError as exc:
+        console.print(f"[bold red]LLM Error:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
 
     table = Table(title=f"Predicted Security Actors — {spec.name} (Total: {pred.total_actors})")
     table.add_column("Category", style="cyan")
@@ -196,7 +200,11 @@ def cmd_generate(
         events_per_actor=events_per_actor,
         seed=seed,
     )
-    sim = simulate_telemetry(spec, cfg)
+    try:
+        sim = simulate_telemetry(spec, cfg, use_llm=use_llm, allow_fallback=not strict_llm)
+    except LLMError as exc:
+        console.print(f"[bold red]LLM Error:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
 
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "architecture.json").write_text(spec.model_dump_json(indent=2), encoding="utf-8")

@@ -5,6 +5,7 @@ from __future__ import annotations
 import random
 from datetime import datetime, timedelta
 
+from archsim.llm_content import TelemetryPlan
 from archsim.models import (
     ActorCategory,
     ArchitectureSpec,
@@ -84,6 +85,7 @@ def generate_baseline_session(
     ctx: TopologyContext | None = None,
     max_steps: int = 5,
     session_idx: int = 1,
+    telemetry_plan: TelemetryPlan | None = None,
 ) -> list[SecurityEvent]:
     """Generate a correlated multi-step normal session sequence within [start_ts, end_dt]."""
     template = SESSION_TEMPLATES.get(actor.category)
@@ -142,6 +144,7 @@ def generate_baseline_session(
             step_idx,
             ctx=topo,
             correlation_id=corr_id,
+            telemetry_plan=telemetry_plan,
         )
         if mode == "idp_fail":
             ev.outcome = "failure"

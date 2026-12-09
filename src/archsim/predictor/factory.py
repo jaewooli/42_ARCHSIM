@@ -7,6 +7,7 @@ import random
 from typing import Literal
 
 from archsim.catalog import ATTACK_SCENARIOS
+from archsim.llm_content import DomainContext
 from archsim.models import (
     ActorCategory,
     ActorCohortPrediction,
@@ -29,10 +30,6 @@ LAST_NAMES = (
     "Chen", "Patel", "Smith", "Garcia", "Miller", "Wilson", "Taylor", "Anderson",
     "Tanaka", "Sato", "Muller", "Rossi", "Wright", "Lopez", "Hill", "Scott",
 )
-CORP_DEPARTMENTS = ("Finance", "HR", "Sales", "Marketing", "Legal", "Operations", "CustomerSuccess")
-ENG_DEPARTMENTS = ("PlatformEng", "BackendEng", "FrontendEng", "DataEng", "MLOps")
-ADMIN_DEPARTMENTS = ("CloudSRE", "SecOps", "ITInfra", "DBA")
-
 USER_AGENTS_HUMAN = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36",
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_5) AppleWebKit/605.1.15 Version/17.5 Safari/605.1.15",
@@ -50,12 +47,6 @@ USER_AGENTS_ATTACKER = (
     "Nuclei - Open-source project (github.com/projectdiscovery/nuclei)",
     "Mozilla/5.0 (compatible; Nmap Scripting Engine)",
     "python-httpx/0.27.0",
-)
-
-SERVICE_NAMES = (
-    "payments-api", "auth-token-svc", "order-worker", "billing-cron",
-    "inventory-sync", "search-indexer", "notification-dispatcher", "analytics-etl",
-    "fraud-scorer", "webhook-relay", "session-cleaner", "report-generator",
 )
 
 EXTERNAL_COUNTRIES = ("KR", "US", "JP", "SG", "DE", "GB", "CA", "AU")
@@ -115,11 +106,19 @@ def materialize_actors(
     spec: ArchitectureSpec,
     cohorts: list[ActorCohortPrediction],
     seed: int = 42,
+    domain_context: DomainContext | None = None,
 ) -> list[MockActor]:
     rng = random.Random(seed)
     edr_vendor = _detect_edr_vendor(spec)
     actors: list[MockActor] = []
-    domain = "corp.example.com"
+    ctx = domain_context or DomainContext()
+    domain = ctx.corporate_domain
+    cust_domain = ctx.customer_email_domain
+    corp_departments = tuple(ctx.corp_departments)
+    eng_departments = tuple(ctx.eng_departments)
+    admin_departments = tuple(ctx.admin_departments)
+    service_names = tuple(ctx.service_names)
+    insider_departments = (corp_departments[0], eng_departments[0], admin_departments[-1])
 
     for cohort in cohorts:
         cat = cohort.category
@@ -141,7 +140,7 @@ def materialize_actors(
                         nature=cohort.nature,
                         username=f"cust_{short_user}",
                         display_name=full_name,
-                        email=f"{short_user}@mail.example.net",
+                        email=f"{short_user}@{cust_domain}",
                         role="Customer",
                         source_ip=_random_ip(rng, f"{rng.choice([52, 104, 121, 175, 211])}.{rng.randint(10, 220)}"),
                         geo_country=rng.choice(EXTERNAL_COUNTRIES),
@@ -182,7 +181,7 @@ def materialize_actors(
                 )
 
             elif cat == ActorCategory.INTERNAL_EMPLOYEE:
-                dept = rng.choice(CORP_DEPARTMENTS)
+                dept = rng.choice(corp_departments)
                 ep = _make_endpoint(
                     rng,
                     dept[:3].upper(),
@@ -217,7 +216,7 @@ def materialize_actors(
                 )
 
             elif cat == ActorCategory.INTERNAL_DEVELOPER:
-                dept = rng.choice(ENG_DEPARTMENTS)
+                dept = rng.choice(eng_departments)
                 ep = _make_endpoint(
                     rng,
                     "DEV",
@@ -252,7 +251,7 @@ def materialize_actors(
                 )
 
             elif cat == ActorCategory.PRIVILEGED_ADMIN:
-                dept = rng.choice(ADMIN_DEPARTMENTS)
+                dept = rng.choice(admin_departments)
                 ep = _make_endpoint(
                     rng,
                     "ADM",
@@ -287,8 +286,8 @@ def materialize_actors(
                 )
 
             elif cat == ActorCategory.SERVICE_ACCOUNT:
-                svc = SERVICE_NAMES[(i - 1) % len(SERVICE_NAMES)]
-                suffix = f"-{i}" if i > len(SERVICE_NAMES) else ""
+                svc = service_names[(i - 1) % len(service_names)]
+                suffix = f"-{i}" if i > len(service_names) else ""
                 svc_user = f"svc-{svc}{suffix}"
                 actors.append(
                     MockActor(
@@ -414,7 +413,7 @@ def materialize_actors(
                 )
 
             elif cat == ActorCategory.COMPROMISED_ENDPOINT:
-                dept = rng.choice(CORP_DEPARTMENTS)
+                dept = rng.choice(corp_departments)
                 ep = _make_endpoint(
                     rng,
                     dept[:3].upper(),
@@ -452,7 +451,7 @@ def materialize_actors(
                 )
 
             elif cat == ActorCategory.INSIDER_THREAT:
-                dept = rng.choice(("Finance", "PlatformEng", "DBA"))
+                dept = rng.choice(insider_departments)
                 ep = _make_endpoint(
                     rng,
                     dept[:3].upper(),
@@ -490,8 +489,8 @@ def materialize_actors(
                 )
 
             elif cat == ActorCategory.COMPROMISED_SERVICE:
-                svc = SERVICE_NAMES[(i - 1) % len(SERVICE_NAMES)]
-                suffix = f"-{i}" if i > len(SERVICE_NAMES) else ""
+                svc = service_names[(i - 1) % len(service_names)]
+                suffix = f"-{i}" if i > len(service_names) else ""
                 actors.append(
                     MockActor(
                         actor_id=actor_id,

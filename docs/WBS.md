@@ -38,9 +38,9 @@
 
 ## 2. 프로젝트 현황 요약
 
-- **현재 상태**: **Phase 1 & Phase 2 + WBS `3.1`~`3.2` 완료** → **Phase 3 (`3.3` LLM 기반 `DomainContext` · `TelemetryPlan` · `EpisodeGenerator`) 진행 대기**
-- **코드베이스**: 커밋 `b29f3f7` 기반 확장 진행 중
-- **검증 기준**: `.venv/bin/pytest -v` (**75/75 통과**)
+- **현재 상태**: **Phase 1 & Phase 2 + WBS `3.1`~`3.3-1` 완료** → **Phase 3 (`3.3-2` LLM `EpisodeGenerator`) 진행 대기**
+- **코드베이스**: `WBS 3.2` 커밋 기반 확장 진행 중
+- **검증 기준**: `.venv/bin/pytest -v` (**78/78 통과**)
 
 ---
 
@@ -115,7 +115,8 @@ flowchart LR
 | :------ | :---- | :------------------------------------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :----------- | :------ |
 | `3.1` | 12/11 | **Terraform 파서 고도화**                                | 중첩 블록/주석(`#`,`//`,`/* */`)/heredoc/문자열(`$${`) 안전 HCL 스캐너, `.tf.json` 지원, `variable`·`locals`(다단 참조)·`merge()`·삼항연산자/인터폴레이션·`count` 해석, 원격(레지스트리 서브모듈 오분류 방지)/로컬 `module` 재귀(순환 방어), 충돌 없는 ID/경계·문자열 안전 엣지, `terraform show -json` Plan/State JSON 파싱(`parsers/terraform.py`, `parsers/__init__.py`). **검증**: `tests/test_terraform_parser.py` + `pytest -v` (70/70) + CLI 스모크 체크 | **P1** | ✅ 완료 (`2026-12-09`) |
 | `3.2` | 12/12 | **Kubernetes 파서 고도화 & Docker Compose 지원**         | 2패스 K8s 파싱(`Service` `LoadBalancer`/`NodePort`/`externalIPs`·`Ingress`→`Service`→워크로드 정확 라우팅·네임스페이스 격리·`List`/null 안전성), RBAC(`ClusterRole`/`Role`+`Binding` 과권한 & `ServiceAccount` 연결), `privileged`/`hostPID`/`hostNetwork`/`docker.sock`/`cap_add` 탐지(`parsers/kubernetes.py`), Docker Compose 파서(`parsers/docker_compose.py`, 포트/루프백/위험 권한/`depends_on`), 통합 감지(`parsers/__init__.py`, `cli.py`). **검증**: `tests/test_k8s_and_compose_parser.py` + 자체 `/grill-me` 게이트 + `pytest -v` (75/75) + CLI 스모크 체크 | **P1** | ✅ 완료 (`2026-12-09`) |
-| `3.3` | 12/13 | **LLM 기반 `DomainContext` · `TelemetryPlan` · `EpisodeGenerator`** | 아키텍처별 도메인/부서/서비스명(`DomainContext`), 컴포넌트별 SQL/URI/버킷 풀(`TelemetryPlan`), 역할·OS별 다채로운 정상/위협 작업 에피소드(`EpisodeGenerator`)를 LLM 배치 생성 + 파라미터 변주·오프라인 Fallback으로 구현. **검증**: 도메인 일치성·스키마 가드레일·재현성 테스트 | **P1** | ⬜ 대기 |
+| `3.3-1` | 12/13 | **LLM 기반 `DomainContext` · Per-Component `TelemetryPlan`** | 1회 배치 LLM 호출로 산업군/도메인/부서/서비스명(`DomainContext`) 및 컴포넌트별 SQL/URI/버킷/네임스페이스(`TelemetryPlan`) 생성(`llm_content.py`), Pydantic·권한·SQL·경로 가드레일, 한국어/영문 산업군 오프라인 Fallback, `factory.py`/`baseline.py`/`sessions.py`/`simulator/__init__.py`/`api/app.py`/`cli.py` 연결(`strict_llm` 502/종료1 포함). **검증**: `tests/test_telemetry_plan.py` + `pytest -v` (78/78) + Zero Dead Fields | **P1** | ✅ 완료 (`2026-12-09`) |
+| `3.3-2` | 12/13 | **LLM 기반 `EpisodeGenerator`** | 역할·OS별 다채로운 정상/위협 작업 에피소드 배치 생성 + 파라미터 변주·오프라인 Fallback(`llm_content.py`, `sessions.py`, `threats.py`). **검증**: 에피소드 다양성·OS/권한 불변식·재현성 테스트 | **P1** | ⬜ 대기 |
 | `3.4` | 12/13 | **MITRE ATT&CK 시나리오 확장 & YAML/LLM 커스텀 DSL + Blind Probing** | Ransomware, CI/CD Supply Chain, Cloud IMDS/SSRF, DNS Tunneling, Impossible Travel, Container Escape, 현실적 Blind Probing/오탐 시도(404/403/AccessDenied·무예외 처리) 추가 및 YAML/LLM 기반 커스텀 공격 체인 DSL 로더 구현. **검증**: 시나리오 체인·MITRE 라벨·커스텀 DSL E2E 테스트 | **P1/P2** | ⬜ 대기 |
 
 ### Phase 4. 대용량 스트리밍, SIEM 연동 & 웹 UI (`4.1`~`4.4`) — 📋 예정 (`2026-12-14` ~ `2026-12-17`)

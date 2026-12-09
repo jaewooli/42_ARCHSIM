@@ -144,7 +144,14 @@ def api_parse(req: ParseRequest) -> ArchitectureSpec:
 def api_predict(req: PredictRequest) -> dict[str, Any]:
     spec = _resolve_spec(req)
     try:
-        result = predict_actors(spec, req.scale)
+        result = predict_actors(
+            spec,
+            req.scale,
+            use_llm=req.use_llm,
+            allow_fallback=not req.strict_llm,
+        )
+    except LLMError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     payload = result.model_dump(mode="json")
@@ -160,7 +167,14 @@ def api_predict(req: PredictRequest) -> dict[str, Any]:
 def api_simulate(req: SimulateRequest) -> dict[str, Any]:
     spec = _resolve_spec(req)
     try:
-        sim = simulate_telemetry(spec, req.scale)
+        sim = simulate_telemetry(
+            spec,
+            req.scale,
+            use_llm=req.use_llm,
+            allow_fallback=not req.strict_llm,
+        )
+    except LLMError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     events_slice = sim.events[: req.max_events_returned]

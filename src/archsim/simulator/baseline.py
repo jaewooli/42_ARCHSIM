@@ -8,6 +8,7 @@ import random
 from datetime import datetime
 from typing import Any
 
+from archsim.llm_content import ComponentTelemetrySpec, DomainContext, TelemetryPlan
 from archsim.models import (
     ActorCategory,
     ArchitectureSpec,
@@ -52,47 +53,10 @@ BENIGN_UNIX_DEV_PROCS = (
     ("zsh", "ssh", "ssh -i ~/.ssh/id_ed25519 dev@bastion.corp.example.com"),
 )
 
-BENIGN_DOMAINS = (
-    "sso.corp.example.com", "api.corp.example.com", "slack.com", "github.com",
-    "docs.google.com", "pypi.org", "registry.npmjs.org", "aws.amazon.com",
-)
-
-BENIGN_HTTP_PATHS = (
-    ("GET", "/api/v1/products", 200),
-    ("GET", "/api/v1/profile", 200),
-    ("POST", "/api/v1/orders", 201),
-    ("GET", "/dashboard", 200),
-    ("GET", "/static/app.bundle.js", 304),
-    ("POST", "/api/v1/search", 200),
-    ("GET", "/healthz", 200),
-)
-
-BENIGN_PUBLIC_HTTP_PATHS = (
-    ("GET", "/", 200),
-    ("GET", "/api/v1/products", 200),
-    ("GET", "/robots.txt", 200),
-    ("GET", "/static/app.bundle.js", 304),
-    ("GET", "/healthz", 200),
-)
-
 BENIGN_PARTNER_HTTP_PATHS = (
     ("POST", "/api/v1/partner/sync", 200),
     ("POST", "/api/v1/webhooks/events", 202),
     ("GET", "/api/v1/partner/status", 200),
-)
-
-BENIGN_DB_QUERIES_READ = (
-    ("SELECT", "orders", "SELECT id, status, total FROM orders WHERE customer_id = $1 LIMIT 20"),
-    ("SELECT", "products", "SELECT sku, name, price FROM products WHERE active = true LIMIT 50"),
-)
-
-BENIGN_DB_QUERIES_WRITE = (
-    ("INSERT", "audit_trail", "INSERT INTO audit_trail (actor, action, ts) VALUES ($1, $2, NOW())"),
-    ("UPDATE", "sessions", "UPDATE sessions SET last_seen = NOW() WHERE session_id = $1"),
-)
-
-BENIGN_DB_QUERIES_ADMIN = (
-    ("ANALYZE", "orders", "ANALYZE VERBOSE orders;"),
 )
 
 BENIGN_K8S_READ_OPS = (
@@ -235,8 +199,10 @@ def generate_baseline_event(
     correlation_id: str | None = None,
     override_target: InfraComponent | None = None,
     src_ip_override: str | None = None,
+    telemetry_plan: TelemetryPlan | None = None,
 ) -> SecurityEvent:
     topo = ctx or TopologyContext(spec)
+    domain_ctx = telemetry_plan.domain if telemetry_plan is not None else DomainContext()
     if override_target is not None:
         target_comp: InfraComponent | None = override_target
         vendor = override_target.vendor
@@ -244,6 +210,9 @@ def generate_baseline_event(
         resolved_ip = override_target.ip_address or "10.30.0.10"
     else:
         target_comp, vendor, dst_comp, resolved_ip = topo.resolve_target(source, actor, rng)
+    comp_plan = (
+        telemetry_plan.components.get(dst_comp) if telemetry_plan is not None else None
+    ) or ComponentTelemetrySpec()
 
     event_id = hashlib.sha256(
         f"{actor.actor_id}:{source.value}:{ts.isoformat()}:{seq}:{correlation_id or ''}".encode()
@@ -305,6 +274,7 @@ def generate_baseline_event(
             parent, proc, cmd = rng.choice(proc_pool)
         event_type = "process_creation"
         action = "process_start"
+        cmd = cmd.replace("corp.example.com", domain_ctx.corporate_domain)
         details = {
             "parent_process": parent,
             "process_name": proc,
@@ -325,7 +295,7 @@ def generate_baseline_event(
             net_proc = "Google Chrome"
         else:
             net_proc = "curl"
-        domain = rng.choice(BENIGN_DOMAINS)
+        domain = rng.choice(domain_ctx.benign_domains)
         event_type = "endpoint_network_connect"
         action = "tcp_connect"
         dst_ip = f"52.{rng.randint(10, 220)}.{rng.randint(1, 250)}.{rng.randint(1, 250)}"
@@ -361,7 +331,7 @@ def generate_baseline_event(
         }
 
     elif source in (LogSourceType.EDR_DNS, LogSourceType.DNS_QUERY):
-        domain = rng.choice(BENIGN_DOMAINS)
+        domain = rng.choice(domain_ctx.benign_domains)
         event_type = "dns_query"
         action = "resolve"
         dns_comps = topo.by_log_source.get(LogSourceType.DNS_QUERY, [])
@@ -384,7 +354,7 @@ def generate_baseline_event(
         outcome = "failure" if failed else "success"
         severity = Severity.LOW if failed else Severity.INFO
         details = {
-            "app_name": rng.choice(("AWS Console", "GitHub Enterprise", "Slack", "Jira", "Customer Portal")),
+            "app_name": rng.choice(domain_ctx.sso_apps),
             "auth_protocol": "OIDC",
             "mfa_method": rng.choice(("okta_verify_push", "webauthn", "totp")),
             "geo_country": actor.geo_country,
@@ -439,13 +409,14 @@ def generate_baseline_event(
                 if "robots_fetch" in typical and rng.random() < 0.35:
                     method, path, status = ("GET", "/robots.txt", 200)
                 else:
-                    method, path, status = rng.choice(BENIGN_PUBLIC_HTTP_PATHS)
+                    method, path, status = rng.choice(comp_plan.http_public_paths)
             elif "partner_api_sync" in typical or "webhook_deliver" in typical:
                 method, path, status = rng.choice(BENIGN_PARTNER_HTTP_PATHS)
             elif "checkout" in typical and rng.random() < 0.30:
-                method, path, status = ("POST", "/api/v1/orders", 201)
+                post_paths = [p for p in comp_plan.http_auth_paths if p[0] == "POST"]
+                method, path, status = rng.choice(post_paths) if post_paths else ("POST", "/api/v1/orders", 201)
             else:
-                method, path, status = rng.choice(BENIGN_HTTP_PATHS)
+                method, path, status = rng.choice(comp_plan.http_auth_paths)
             event_type = "waf_inspection" if source == LogSourceType.WAF else "http_request"
             action = "allow" if source == LogSourceType.WAF else method.lower()
         details = {
@@ -475,7 +446,8 @@ def generate_baseline_event(
             typical & {"k8s_admin", "k8s_deploy"}
         )
         k8s_pool = BENIGN_K8S_READ_OPS + BENIGN_K8S_WRITE_OPS if can_write else BENIGN_K8S_READ_OPS
-        verb, resource, ns = rng.choice(k8s_pool)
+        verb, resource, default_ns = rng.choice(k8s_pool)
+        ns = rng.choice(comp_plan.k8s_namespaces) if comp_plan.k8s_namespaces else default_ns
         event_type = "k8s_api_audit"
         action = f"{verb}:{resource}"
         details = {
@@ -548,31 +520,35 @@ def generate_baseline_event(
             and actor.category == ActorCategory.PRIVILEGED_ADMIN
             and rng.random() < 0.12
         ):
-            op, table, sql = ("SELECT", "orders", "SELECT region, COUNT(*) FROM orders GROUP BY region;")
+            table = comp_plan.db_read_queries[0][1]
+            op, sql = ("SELECT", f"SELECT COUNT(*) AS row_count FROM {table};")
             event_type = "database_query"
             action = "select"
             severity = Severity.LOW
             labels["is_benign_anomaly"] = True
             labels["anomaly_reason"] = "scheduled_admin_report"
             details = {
-                "database": "prod_core",
+                "database": comp_plan.db_name,
                 "table": table,
                 "sql_statement": sql,
                 "rows_returned": rng.randint(15000, 45000),
                 "duration_ms": rng.randint(350, 1200),
             }
         else:
+            read_queries = comp_plan.db_read_queries
+            write_queries = comp_plan.db_write_queries
+            admin_queries = [("ANALYZE", read_queries[0][1], f"ANALYZE VERBOSE {read_queries[0][1]};")]
             if priv == "admin" or "db_maintenance" in typical:
-                db_pool = BENIGN_DB_QUERIES_READ + BENIGN_DB_QUERIES_WRITE + BENIGN_DB_QUERIES_ADMIN
+                db_pool = read_queries + write_queries + admin_queries
             elif priv == "system":
-                db_pool = BENIGN_DB_QUERIES_READ + BENIGN_DB_QUERIES_WRITE
+                db_pool = read_queries + write_queries
             else:
-                db_pool = BENIGN_DB_QUERIES_READ
+                db_pool = read_queries
             op, table, sql = rng.choice(db_pool)
             event_type = "database_query"
             action = op.lower()
             details = {
-                "database": "prod_core",
+                "database": comp_plan.db_name,
                 "table": table,
                 "sql_statement": sql,
                 "rows_returned": rng.randint(1, 50) if op == "SELECT" else 1,
@@ -581,11 +557,12 @@ def generate_baseline_event(
 
     elif source == LogSourceType.STORAGE_ACCESS:
         op = rng.choice(("GetObject", "PutObject", "ListBucket"))
+        prefix = rng.choice(comp_plan.storage_prefixes)
         event_type = "object_storage_access"
         action = op
         details = {
-            "bucket": "corp-prod-data",
-            "object_key": f"uploads/2026/12/item_{rng.randint(100, 999)}.json",
+            "bucket": comp_plan.storage_bucket,
+            "object_key": f"{prefix}/item_{rng.randint(100, 999)}.json",
             "bytes_transferred": rng.randint(1024, 512000),
         }
 
@@ -597,7 +574,7 @@ def generate_baseline_event(
         else:
             action = rng.choice(("workflow_run", "artifact_upload", "container_image_push"))
         details = {
-            "repository": "corp/core-platform",
+            "repository": rng.choice(domain_ctx.git_repos),
             "branch": rng.choice(("main", "release/v2.4")),
             "commit_sha": hashlib.sha1(f"{seq}:{actor.actor_id}".encode()).hexdigest()[:12],
             "runner": actor.username,
@@ -610,8 +587,8 @@ def generate_baseline_event(
         action = "deliver"
         details = {
             "sender": f"partner{rng.randint(1, 40)}@trusted-vendor.com",
-            "recipient": actor.email or f"{actor.username}@corp.example.com",
-            "subject": rng.choice(("Weekly Sync Notes", "Q4 Roadmap Update", "Invoice Receipt #4412")),
+            "recipient": actor.email or f"{actor.username}@{domain_ctx.corporate_domain}",
+            "subject": rng.choice(domain_ctx.email_subjects),
             "spf": "pass",
             "dkim": "pass",
             "dmarc": "pass",
