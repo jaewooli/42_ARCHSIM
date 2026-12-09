@@ -73,7 +73,7 @@ def _parse_overrides(overrides: list[str]) -> dict[ActorCategory, int]:
 def cmd_parse(
     source: Optional[str] = typer.Argument(None, help="Path to topology YAML/JSON, .tf file/dir, K8s YAML, or inline text."),
     text: Optional[str] = typer.Option(None, "--text", "-t", help="Inline architecture description."),
-    fmt: InputFormat = typer.Option("auto", "--format", "-f", help="auto|topology|terraform|kubernetes|natural_language"),
+    fmt: InputFormat = typer.Option("auto", "--format", "-f", help="auto|topology|terraform|kubernetes|docker_compose|natural_language"),
     use_llm: bool = typer.Option(True, "--llm/--no-llm", help="Use configured LLM for natural language parsing."),
     strict_llm: bool = typer.Option(False, "--strict-llm", help="Fail instead of falling back to rule-based parser if LLM fails or is unconfigured."),
     json_out: bool = typer.Option(False, "--json", help="Print normalized ArchitectureSpec as JSON."),
