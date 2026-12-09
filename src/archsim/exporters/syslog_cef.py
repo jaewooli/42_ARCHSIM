@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 from archsim.models import SecurityEvent, Severity
 
 SYSLOG_SEV: dict[Severity, int] = {
@@ -22,7 +24,32 @@ CEF_SEV: dict[Severity, int] = {
 
 
 def _cef_escape(val: object) -> str:
-    return str(val).replace("\\", "\\\\").replace("|", "\\|").replace("=", "\\=").replace("\n", " ")
+    return (
+        str(val)
+        .replace("\\", "\\\\")
+        .replace("|", "\\|")
+        .replace("=", "\\=")
+        .replace("\r", " ")
+        .replace("\n", " ")
+    )
+
+
+def _syslog_token(val: str) -> str:
+    """Sanitize RFC 5424 header tokens (HOSTNAME / APP-NAME / MSGID) so they contain no whitespace."""
+    cleaned = re.sub(r"\s+", "_", val.strip())
+    return cleaned or "-"
+
+
+def _syslog_sd_escape(val: object) -> str:
+    """Escape RFC 5424 SD-PARAM value (`\\`, `"`, `]`) and strip line breaks."""
+    return (
+        str(val)
+        .replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("]", "\\]")
+        .replace("\r", " ")
+        .replace("\n", " ")
+    )
 
 
 def to_cef_line(event: SecurityEvent, strip_labels: bool = False) -> str:
@@ -61,23 +88,23 @@ def to_syslog_line(event: SecurityEvent, strip_labels: bool = False) -> str:
     # Facility 10 (security/authpriv) * 8 + severity
     pri = 10 * 8 + SYSLOG_SEV[event.severity]
     ts = event.timestamp.isoformat()
-    host = event.hostname or event.dst_component
-    app = event.vendor
-    msgid = event.log_source.value
+    host = _syslog_token(event.hostname or event.dst_component)
+    app = _syslog_token(event.vendor)
+    msgid = _syslog_token(event.log_source.value)
 
     sd_fields = [
-        f'actor="{event.actor_id}"',
-        f'user="{event.username}"',
-        f'category="{event.actor_category.value}"',
-        f'src="{event.src_ip}"',
-        f'dst="{event.dst_ip or "-"}"',
-        f'action="{event.action}"',
-        f'outcome="{event.outcome}"',
+        f'actor="{_syslog_sd_escape(event.actor_id)}"',
+        f'user="{_syslog_sd_escape(event.username)}"',
+        f'category="{_syslog_sd_escape(event.actor_category.value)}"',
+        f'src="{_syslog_sd_escape(event.src_ip)}"',
+        f'dst="{_syslog_sd_escape(event.dst_ip or "-")}"',
+        f'action="{_syslog_sd_escape(event.action)}"',
+        f'outcome="{_syslog_sd_escape(event.outcome)}"',
     ]
     if event.correlation_id:
-        sd_fields.append(f'corr="{event.correlation_id}"')
+        sd_fields.append(f'corr="{_syslog_sd_escape(event.correlation_id)}"')
     if not strip_labels and event.labels.get("mitre_technique"):
-        sd_fields.append(f'mitre="{event.labels["mitre_technique"]}"')
+        sd_fields.append(f'mitre="{_syslog_sd_escape(event.labels["mitre_technique"])}"')
 
     detail_preview = " ".join(
         f"{k}={v}" for k, v in list(event.details.items())[:5] if v is not None

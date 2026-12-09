@@ -7,6 +7,7 @@ from typing import Optional
 
 import typer
 import uvicorn
+import yaml
 from rich.console import Console
 from rich.table import Table
 
@@ -44,6 +45,9 @@ def _load_spec(
             return parse_architecture_text(source, fmt=fmt, use_llm=use_llm, allow_fallback=allow_fallback)
     except LLMError as exc:
         console.print(f"[bold red]LLM Error:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+    except (ValueError, yaml.YAMLError, FileNotFoundError) as exc:
+        console.print(f"[bold red]Input Error:[/bold red] {exc}")
         raise typer.Exit(code=1) from exc
     raise typer.BadParameter("Provide either a file/directory path or --text.")
 

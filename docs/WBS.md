@@ -38,9 +38,9 @@
 
 ## 2. 프로젝트 현황 요약
 
-- **현재 상태**: **Phase 1 & Phase 2 완료** → **Phase 3 (`3.1` Terraform 파서 고도화) 진행 대기**
-- **코드베이스**: 커밋 `4b65743` 기반 확장 진행 중
-- **검증 기준**: `.venv/bin/pytest -v` (**56/56 통과**)
+- **현재 상태**: **Phase 1 & Phase 2 + WBS `3.1` 완료** → **Phase 3 (`3.2` Kubernetes 파서 고도화 & Docker Compose 지원) 진행 대기**
+- **코드베이스**: 커밋 `7ec9a9e` 기반 확장 진행 중
+- **검증 기준**: `.venv/bin/pytest -v` (**65/65 통과**)
 
 ---
 
@@ -61,7 +61,7 @@ flowchart LR
 | :---------------- | :--------------------------------------------------------- | :---------------------------- | :--------- | :-------------------------------------------------------------------------------------------- |
 | **Phase 1** | Core Engine MVP                                            | ~ 2026-12-08                  | ✅ 완료    | 4종 파서, 예측기, 시뮬레이터, 5종 익스포터, CLI/API 기반 구축                                 |
 | **Phase 2** | P0/P1 기존 기능 완성도 극대화 (무오류·무버그·데드코드 0) | 2026-12-08 ~ 2026-12-10 (3일) | ✅ 완료 (`2026-12-09`) | P0 버그·논리 오류·데드코드 제거, 미사용 필드 실사용 연결, OS/시간/토폴로지/OCSF 완결성 확보 |
-| **Phase 3** | 파서 확장 & 공격 시나리오 고도화                           | 2026-12-11 ~ 2026-12-13 (3일) | 🚧 다음 진행 | Terraform Plan JSON/모듈, K8s RBAC/Compose, LLM `DomainContext`·`TelemetryPlan`·`EpisodeGenerator`, MITRE 시나리오 & DSL |
+| **Phase 3** | 파서 확장 & 공격 시나리오 고도화                           | 2026-12-11 ~ 2026-12-13 (3일) | 🚧 진행 중 | Terraform Plan JSON/모듈, K8s RBAC/Compose, LLM `DomainContext`·`TelemetryPlan`·`EpisodeGenerator`, MITRE 시나리오 & DSL |
 | **Phase 4** | 스트리밍, SIEM 연동 & 웹 UI                                | 2026-12-14 ~ 2026-12-17 (4일) | 📋 예정    | 제너레이터 기반 스트리밍, 실시간 SIEM Sink/네이티브 포맷, 탐지 평가기, 웹 대시보드            |
 | **Phase 5** | QA, CI/CD & `v1.0.0` 릴리즈                              | 2026-12-18 ~ 2026-12-19 (2일) | 📋 예정    | 전체 회귀/성능 벤치마크 테스트, GitHub Actions CI, Docker 패키징 및 문서화                    |
 
@@ -109,14 +109,14 @@ flowchart LR
 | `2.4`  | 12/10 | **OS별 행위 현실화 & `os_version`/`mac_address` 반영 + 오탐 노이즈**                | `2.4-1` (`baseline.py` OS별 프로세스/경로·`os_version`/`mac_address`), `2.4-2` (`threats.py` OS별 공격 체인·동적 PID/PPID 트리), `2.4-3` (OS별 오탐 유발 정상 행위 Benign Anomaly). **검증**: `test_os_realism.py`, `test_benign_anomalies.py` + `pytest -v` (55/55) | **P1**    | ✅ 완료 (`2026-12-09`) |
 | `2.5`  | 12/10 | **OCSF v1.1 스키마 정합성 보강 및 검증**                                                | `activity_id`, `type_uid` (`class_uid * 100 + activity_id`), `type_name`, `status_id`, `device.mac`/`device.os`, `file`/`query`/`email` 객체 보강(`exporters/ocsf.py`). **검증**: `tests/test_ocsf_exporter.py` 18종 전수 검증 + `pytest -v` (56/56) | **P1**    | ✅ 완료 (`2026-12-09`) |
 
-### Phase 3. 파서 확장 & 공격 시나리오 고도화 (`3.1`~`3.4`) — 📋 예정 (`2026-12-11` ~ `2026-12-13`)
+### Phase 3. 파서 확장 & 공격 시나리오 고도화 (`3.1`~`3.4`) — 🚧 진행 중 (`2026-12-11` ~ `2026-12-13`)
 
 | WBS ID  | 일정  | 작업 항목                                                      | 주요 내용 및 필수 검증 기준                                                                                                                                                                                              | 우선순위     | 상태    |
 | :------ | :---- | :------------------------------------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :----------- | :------ |
-| `3.1` | 12/11 | **Terraform 파서 고도화**                                | `terraform show -json` Plan JSON 파싱, `module`/`variable`/`locals` 해석, 중첩 블록 안전 파싱. **검증**: 모듈/변수 포함 TF 및 Plan JSON 파싱 테스트                                                        | **P1** | ⬜ 대기 |
+| `3.1` | 12/11 | **Terraform 파서 고도화**                                | 중첩 블록/주석(`#`,`//`,`/* */`)/heredoc/문자열 안전 HCL 스캐너, `variable`·`locals`·`merge()`·삼항연산자/인터폴레이션·`count` 해석, 원격/로컬 `module` 재귀(순환 방어), 충돌 없는 ID/경계 안전 엣지, `terraform show -json` Plan/State JSON 파싱(`parsers/terraform.py`, `parsers/__init__.py`). **검증**: `tests/test_terraform_parser.py` + `pytest -v` (65/65) + CLI 스모크 체크 | **P1** | ✅ 완료 (`2026-12-09`) |
 | `3.2` | 12/12 | **Kubernetes 파서 고도화 & Docker Compose 지원**         | `Service` 노출 타입, RBAC(`ClusterRoleBinding`) 과권한, `privileged` Pod 탐지, `docker-compose.yml` 파서 추가. **검증**: K8s RBAC/노출 및 Compose 파싱 테스트                                              | **P1** | ⬜ 대기 |
 | `3.3` | 12/13 | **LLM 기반 `DomainContext` · `TelemetryPlan` · `EpisodeGenerator`** | 아키텍처별 도메인/부서/서비스명(`DomainContext`), 컴포넌트별 SQL/URI/버킷 풀(`TelemetryPlan`), 역할·OS별 다채로운 정상/위협 작업 에피소드(`EpisodeGenerator`)를 LLM 배치 생성 + 파라미터 변주·오프라인 Fallback으로 구현. **검증**: 도메인 일치성·스키마 가드레일·재현성 테스트 | **P1** | ⬜ 대기 |
-| `3.4` | 12/13 | **MITRE ATT&CK 시나리오 확장 & YAML/LLM 커스텀 DSL**      | Ransomware, CI/CD Supply Chain, Cloud IMDS/SSRF, DNS Tunneling, Impossible Travel, Container Escape 추가 및 YAML/LLM 기반 커스텀 공격 체인 DSL 로더 구현. **검증**: 시나리오 체인·MITRE 라벨·커스텀 DSL E2E 테스트 | **P1/P2** | ⬜ 대기 |
+| `3.4` | 12/13 | **MITRE ATT&CK 시나리오 확장 & YAML/LLM 커스텀 DSL + Blind Probing** | Ransomware, CI/CD Supply Chain, Cloud IMDS/SSRF, DNS Tunneling, Impossible Travel, Container Escape, 현실적 Blind Probing/오탐 시도(404/403/AccessDenied·무예외 처리) 추가 및 YAML/LLM 기반 커스텀 공격 체인 DSL 로더 구현. **검증**: 시나리오 체인·MITRE 라벨·커스텀 DSL E2E 테스트 | **P1/P2** | ⬜ 대기 |
 
 ### Phase 4. 대용량 스트리밍, SIEM 연동 & 웹 UI (`4.1`~`4.4`) — 📋 예정 (`2026-12-14` ~ `2026-12-17`)
 

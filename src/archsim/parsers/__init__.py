@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import re
 from pathlib import Path
 from typing import Literal
 
@@ -11,7 +13,7 @@ from archsim.llm import LLMClient
 from archsim.models import ArchitectureSpec
 from archsim.parsers.kubernetes import parse_kubernetes_text
 from archsim.parsers.natural_language import parse_natural_language
-from archsim.parsers.terraform import parse_terraform_text
+from archsim.parsers.terraform import is_terraform_json, is_terraform_json_config, parse_terraform_text
 from archsim.parsers.topology import parse_topology_text
 
 InputFormat = Literal["auto", "topology", "terraform", "kubernetes", "natural_language"]
@@ -20,20 +22,35 @@ InputFormat = Literal["auto", "topology", "terraform", "kubernetes", "natural_la
 def detect_format(text: str, filename: str | None = None) -> InputFormat:
     if filename:
         lower = filename.lower()
-        if lower.endswith(".tf") or lower.endswith(".hcl"):
+        if lower.endswith(".tf") or lower.endswith(".hcl") or lower.endswith(".tf.json"):
             return "terraform"
         if lower.endswith(".txt") or lower.endswith(".md"):
             return "natural_language"
 
     stripped = text.strip()
-    if 'resource "' in stripped and "{" in stripped:
+    if re.search(r'(?m)^\s*(resource|module)\s+"[^"]+"', stripped) and "{" in stripped:
         return "terraform"
+
+    if stripped.startswith("{"):
+        try:
+            obj = json.loads(stripped)
+            if isinstance(obj, dict):
+                if is_terraform_json(obj) or is_terraform_json_config(obj):
+                    return "terraform"
+                if "apiVersion" in obj and "kind" in obj:
+                    return "kubernetes"
+                if "components" in obj:
+                    return "topology"
+        except json.JSONDecodeError:
+            pass
 
     if stripped.startswith("{") or ":" in stripped:
         try:
             docs = list(yaml.safe_load_all(stripped))
             dict_docs = [d for d in docs if isinstance(d, dict)]
             if dict_docs:
+                if any(is_terraform_json(d) or is_terraform_json_config(d) for d in dict_docs):
+                    return "terraform"
                 if any("apiVersion" in d and "kind" in d for d in dict_docs):
                     return "kubernetes"
                 if any("components" in d for d in dict_docs):
@@ -52,12 +69,17 @@ def parse_architecture_text(
     llm_client: LLMClient | None = None,
     use_llm: bool = True,
     allow_fallback: bool = True,
+    base_dir: Path | None = None,
 ) -> ArchitectureSpec:
     resolved = detect_format(text, filename=filename) if fmt == "auto" else fmt
     if resolved == "topology":
         spec = parse_topology_text(text)
     elif resolved == "terraform":
-        spec = parse_terraform_text(text, name=name or (Path(filename).stem if filename else "Terraform Infra"))
+        spec = parse_terraform_text(
+            text,
+            name=name or (Path(filename).stem if filename else "Terraform Infra"),
+            base_dir=base_dir,
+        )
     elif resolved == "kubernetes":
         spec = parse_kubernetes_text(text, name=name or (Path(filename).stem if filename else "Kubernetes Infra"))
     elif resolved == "natural_language":
@@ -89,7 +111,7 @@ def parse_architecture_path(
         tf_files = sorted(p.glob("*.tf"))
         if tf_files:
             combined = "\n\n".join(f.read_text(encoding="utf-8") for f in tf_files)
-            return parse_terraform_text(combined, name=p.name)
+            return parse_terraform_text(combined, name=p.name, base_dir=p)
         yaml_files = sorted(list(p.glob("*.yaml")) + list(p.glob("*.yml")))
         if yaml_files:
             combined = "\n---\n".join(f.read_text(encoding="utf-8") for f in yaml_files)
@@ -100,6 +122,7 @@ def parse_architecture_path(
                 llm_client=llm_client,
                 use_llm=use_llm,
                 allow_fallback=allow_fallback,
+                base_dir=p,
             )
         raise FileNotFoundError(f"No .tf or .yaml/.yml files found in directory: {p}")
 
@@ -112,4 +135,5 @@ def parse_architecture_path(
         llm_client=llm_client,
         use_llm=use_llm,
         allow_fallback=allow_fallback,
+        base_dir=p.parent,
     )

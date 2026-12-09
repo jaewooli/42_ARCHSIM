@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
+import yaml
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
@@ -14,6 +15,7 @@ from archsim.exporters.ocsf import to_ocsf_record
 from archsim.llm import LLMConfig, LLMError
 from archsim.models import ArchitectureSpec, ScaleConfig
 from archsim.parsers import InputFormat, parse_architecture_text
+from archsim.parsers.base import enrich_architecture
 from archsim.predictor import predict_actors
 from archsim.simulator import simulate_telemetry
 
@@ -61,7 +63,7 @@ class SimulateRequest(BaseModel):
 
 def _resolve_spec(req: PredictRequest | SimulateRequest) -> ArchitectureSpec:
     if req.architecture is not None:
-        return req.architecture
+        return enrich_architecture(req.architecture.model_copy(deep=True))
     if req.content:
         try:
             return parse_architecture_text(
@@ -72,7 +74,7 @@ def _resolve_spec(req: PredictRequest | SimulateRequest) -> ArchitectureSpec:
             )
         except LLMError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
-        except ValueError as exc:
+        except (ValueError, yaml.YAMLError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
     raise HTTPException(status_code=400, detail="Provide either 'content' or 'architecture'.")
 
@@ -134,7 +136,7 @@ def api_parse(req: ParseRequest) -> ArchitectureSpec:
         )
     except LLMError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
-    except Exception as exc:
+    except (ValueError, yaml.YAMLError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
