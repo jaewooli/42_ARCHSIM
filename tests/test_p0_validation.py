@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
+
 import pytest
 from fastapi.testclient import TestClient
 
 from archsim.api.app import app
-from archsim.models import ActorCategory, AssetType, ScaleConfig, ScalePreset
+from archsim.exporters.syslog_cef import to_syslog_line
+from archsim.models import ActorCategory, AssetType, LogSourceType, ScaleConfig, ScalePreset, SecurityEvent, Severity
 from archsim.parsers import parse_architecture_text
 from archsim.predictor import predict_actors
 
@@ -128,3 +131,61 @@ def test_topology_invalid_edges_and_missing_component_type():
     for endpoint in ("/api/v1/parse", "/api/v1/predict", "/api/v1/simulate"):
         resp = client.post(endpoint, json={"content": missing_type_yaml, "format": "topology"})
         assert resp.status_code == 422
+
+
+def test_api_broken_yaml_returns_422_and_raw_architecture_is_enriched():
+    client = TestClient(app, raise_server_exceptions=False)
+    broken_yaml = "components: [1, 2]\n  bad: indent"
+    for endpoint in ("/api/v1/parse", "/api/v1/predict", "/api/v1/simulate"):
+        resp = client.post(endpoint, json={"content": broken_yaml, "format": "topology"})
+        assert resp.status_code == 422
+
+    # Un-enriched architecture passed directly to /api/v1/predict and /api/v1/simulate must still be enriched
+    raw_arch = {
+        "name": "RawAPI",
+        "components": [{"id": "edge_waf", "name": "WAF", "type": "waf", "zone": "dmz"}],
+    }
+    r_pred = client.post("/api/v1/predict", json={"architecture": raw_arch, "scale": {"total_actors": 12}})
+    assert r_pred.status_code == 200
+    all_expected = {ls for c in r_pred.json()["cohorts"] for ls in c["expected_log_sources"]}
+    assert "edr_process" not in all_expected
+
+    r_sim = client.post(
+        "/api/v1/simulate",
+        json={"architecture": raw_arch, "scale": {"total_actors": 12, "threat_ratio": 0.0, "events_per_actor": 2}},
+    )
+    assert r_sim.status_code == 200
+    events = r_sim.json()["events"]
+    assert len(events) > 0
+    for ev in events:
+        if ev["dst_component"] == "edge_waf":
+            assert ev["dst_ip"].startswith("10.10.")
+            assert ev["details"]["dst_fqdn"] is not None
+
+
+def test_syslog_rfc5424_header_and_sd_param_escaping():
+    ev = SecurityEvent(
+        event_id="evt-1",
+        timestamp=datetime(2026, 12, 9, 12, 0, 0, tzinfo=timezone.utc),
+        log_source=LogSourceType.HTTP_ACCESS,
+        vendor="custom vendor",
+        event_type="http_request",
+        severity=Severity.LOW,
+        actor_id="act-1",
+        actor_category=ActorCategory.EXTERNAL_CUSTOMER,
+        username='alice "test"]\\name',
+        hostname="web host 01",
+        src_ip="198.51.100.5",
+        dst_ip="10.10.1.5",
+        dst_component="edge waf",
+        action="get",
+        outcome="success",
+    )
+    line = to_syslog_line(ev)
+    header_part, sd_rest = line.split(" [archsim@32473 ", 1)
+    header_tokens = header_part.split(" ")
+    # Header must have 7 space-delimited RFC5424 fields: PRI+VER TS HOST APP PROCID MSGID
+    assert len(header_tokens) == 6
+    assert header_tokens[2] == "web_host_01"
+    assert header_tokens[3] == "custom_vendor"
+    assert r'user="alice \"test\"\]\\name"' in sd_rest

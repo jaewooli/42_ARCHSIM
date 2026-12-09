@@ -416,3 +416,181 @@ def test_terraform_plan_and_state_json_e2e():
     # Invalid JSON raises clear ValueError
     with pytest.raises(ValueError):
         parse_terraform_text("{invalid json")
+
+
+def test_plan_json_child_module_no_bogus_edges_and_dotted_for_each():
+    plan_with_vars = {
+        "format_version": "1.2",
+        "planned_values": {
+            "root_module": {
+                "child_modules": [
+                    {
+                        "address": "module.app",
+                        "resources": [
+                            {
+                                "address": 'module.app.aws_s3_bucket.site["app.example.com"]',
+                                "mode": "managed",
+                                "type": "aws_s3_bucket",
+                                "name": "site",
+                                "index": "app.example.com",
+                                "values": {"bucket": "app.example.com"},
+                                "depends_on": ["aws_iam_role.writer"],
+                            },
+                            {
+                                "address": "module.app.aws_iam_role.writer",
+                                "mode": "managed",
+                                "type": "aws_iam_role",
+                                "name": "writer",
+                                "values": {"name": "writer"},
+                            },
+                            {
+                                "address": "module.app.aws_db_instance.unrelated_db",
+                                "mode": "managed",
+                                "type": "aws_db_instance",
+                                "name": "unrelated_db",
+                                "values": {"identifier": "unrelated"},
+                            },
+                        ],
+                    }
+                ]
+            }
+        },
+        "configuration": {
+            "root_module": {
+                "module_calls": {
+                    "app": {
+                        "module": {
+                            "resources": [
+                                {
+                                    "address": "aws_s3_bucket.site",
+                                    "expressions": {
+                                        "bucket": {"references": ["var.bucket_name", "local.prefix", "data.aws_caller_identity.current.account_id"]}
+                                    },
+                                }
+                            ]
+                        }
+                    }
+                }
+            }
+        },
+    }
+    spec = parse_architecture_text(json.dumps(plan_with_vars))
+    s3 = next(c for c in spec.components if c.type == AssetType.OBJECT_STORAGE)
+    role = next(c for c in spec.components if c.type == AssetType.IAM)
+    db = next(c for c in spec.components if c.type == AssetType.DATABASE)
+
+    # Real depends_on edge inside dotted for_each module works; var./local./data. must NOT link to unrelated_db
+    assert [(e.source, e.target) for e in spec.edges] == [(s3.id, role.id)]
+    assert not any(e.target == db.id for e in spec.edges)
+
+
+def test_hcl_single_line_map_escaped_interp_multihop_locals_and_string_masking():
+    tf_text = """
+    locals {
+      role_arn   = aws_iam_role.eks_role.arn
+      nested_arn = local.role_arn
+      literal    = "$${UNCLOSED"
+    }
+
+    resource "aws_iam_role" "eks_role" {
+      name = "eks-role"
+    }
+
+    resource "aws_eks_cluster" "core" {
+      name     = "core-eks"
+      role_arn = local.nested_arn
+      tags     = { env = "staging", owner = "secops" }
+    }
+
+    resource "aws_s3_bucket" "logs" {
+      bucket = "audit-logs"
+    }
+
+    resource "aws_instance" "web" {
+      user_data = "echo $${UNCLOSED && literal $${foo}"
+      tags = {
+        escaped_note = "not referencing aws_s3_bucket.logs"
+        alb_endpoint = "https://${aws_lb.edge.dns_name}"
+      }
+    }
+
+    resource "aws_lb" "edge" {
+      name = "edge-alb"
+    }
+    """
+    spec = parse_terraform_text(tf_text, name="RegressionHCL")
+    by_name = {c.metadata["terraform_name"]: c for c in spec.components}
+    assert {"eks_role", "core", "logs", "web", "edge"} == set(by_name)
+
+    # Single-line comma-separated HCL map parsed cleanly
+    assert by_name["core"].tags == {"env": "staging", "owner": "secops"}
+
+    # Multi-hop locals edge: core -> eks_role
+    assert any(e.source == by_name["core"].id and e.target == by_name["eks_role"].id for e in spec.edges)
+
+    # Plain string literal does NOT create edge; ${...} interpolation DOES create edge
+    assert not any(e.source == by_name["web"].id and e.target == by_name["logs"].id for e in spec.edges)
+    assert any(e.source == by_name["web"].id and e.target == by_name["edge"].id for e in spec.edges)
+
+
+def test_tf_json_config_remote_module_exposure_and_registry_submodules():
+    tf_json = json.dumps(
+        {
+            "variable": {"env": {"default": "prod-jp"}},
+            "locals": {"bucket_name": "${var.env}-security-logs"},
+            "resource": {
+                "aws_s3_bucket": {
+                    "logs": {
+                        "bucket": "${local.bucket_name}",
+                        "tags": {"env": "${var.env}"},
+                    }
+                },
+                "aws_eks_cluster": {
+                    "core": {
+                        "name": "core-eks",
+                        "role_arn": "${aws_iam_role.eks.arn}",
+                    }
+                },
+                "aws_iam_role": {
+                    "eks": {"name": "eks-role"}
+                },
+            },
+        }
+    )
+    assert detect_format(tf_json, filename="main.tf.json") == "terraform"
+    spec_json = parse_architecture_text(tf_json, filename="main.tf.json")
+    assert spec_json.source_format == "terraform_json"
+    assert "prod-jp" in spec_json.environments
+    s3 = next(c for c in spec_json.components if c.type == AssetType.OBJECT_STORAGE)
+    eks = next(c for c in spec_json.components if c.type == AssetType.KUBERNETES)
+    role = next(c for c in spec_json.components if c.type == AssetType.IAM)
+    assert "prod-jp-security-logs" in s3.name
+    assert any(e.source == eks.id and e.target == role.id for e in spec_json.edges)
+
+    # Remote module exposures + registry submodule accuracy
+    mod_tf = """
+    module "internal_alb" {
+      source   = "terraform-aws-modules/alb/aws"
+      internal = true
+    }
+
+    module "public_db" {
+      source              = "terraform-aws-modules/rds/aws"
+      publicly_accessible = true
+    }
+
+    module "irsa" {
+      source = "terraform-aws-modules/iam/aws//modules/iam-role-for-service-accounts-eks"
+    }
+
+    module "sg_redis" {
+      source = "terraform-aws-modules/security-group/aws//modules/redis"
+    }
+    """
+    mod_spec = parse_terraform_text(mod_tf)
+    by_mod = {c.metadata["terraform_name"]: c for c in mod_spec.components}
+    assert by_mod["internal_alb"].exposure == "internal"
+    assert by_mod["public_db"].exposure == "public"
+    assert by_mod["irsa"].type == AssetType.IAM
+    assert "sg_redis" not in by_mod
+

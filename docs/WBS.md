@@ -40,7 +40,7 @@
 
 - **현재 상태**: **Phase 1 & Phase 2 + WBS `3.1` 완료** → **Phase 3 (`3.2` Kubernetes 파서 고도화 & Docker Compose 지원) 진행 대기**
 - **코드베이스**: 커밋 `7ec9a9e` 기반 확장 진행 중
-- **검증 기준**: `.venv/bin/pytest -v` (**65/65 통과**)
+- **검증 기준**: `.venv/bin/pytest -v` (**70/70 통과**)
 
 ---
 
@@ -113,7 +113,7 @@ flowchart LR
 
 | WBS ID  | 일정  | 작업 항목                                                      | 주요 내용 및 필수 검증 기준                                                                                                                                                                                              | 우선순위     | 상태    |
 | :------ | :---- | :------------------------------------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :----------- | :------ |
-| `3.1` | 12/11 | **Terraform 파서 고도화**                                | 중첩 블록/주석(`#`,`//`,`/* */`)/heredoc/문자열 안전 HCL 스캐너, `variable`·`locals`·`merge()`·삼항연산자/인터폴레이션·`count` 해석, 원격/로컬 `module` 재귀(순환 방어), 충돌 없는 ID/경계 안전 엣지, `terraform show -json` Plan/State JSON 파싱(`parsers/terraform.py`, `parsers/__init__.py`). **검증**: `tests/test_terraform_parser.py` + `pytest -v` (65/65) + CLI 스모크 체크 | **P1** | ✅ 완료 (`2026-12-09`) |
+| `3.1` | 12/11 | **Terraform 파서 고도화**                                | 중첩 블록/주석(`#`,`//`,`/* */`)/heredoc/문자열(`$${`) 안전 HCL 스캐너, `.tf.json` 지원, `variable`·`locals`(다단 참조)·`merge()`·삼항연산자/인터폴레이션·`count` 해석, 원격(레지스트리 서브모듈 오분류 방지)/로컬 `module` 재귀(순환 방어), 충돌 없는 ID/경계·문자열 안전 엣지, `terraform show -json` Plan/State JSON 파싱(`parsers/terraform.py`, `parsers/__init__.py`). **검증**: `tests/test_terraform_parser.py` + `pytest -v` (70/70) + CLI 스모크 체크 | **P1** | ✅ 완료 (`2026-12-09`) |
 | `3.2` | 12/12 | **Kubernetes 파서 고도화 & Docker Compose 지원**         | `Service` 노출 타입, RBAC(`ClusterRoleBinding`) 과권한, `privileged` Pod 탐지, `docker-compose.yml` 파서 추가. **검증**: K8s RBAC/노출 및 Compose 파싱 테스트                                              | **P1** | ⬜ 대기 |
 | `3.3` | 12/13 | **LLM 기반 `DomainContext` · `TelemetryPlan` · `EpisodeGenerator`** | 아키텍처별 도메인/부서/서비스명(`DomainContext`), 컴포넌트별 SQL/URI/버킷 풀(`TelemetryPlan`), 역할·OS별 다채로운 정상/위협 작업 에피소드(`EpisodeGenerator`)를 LLM 배치 생성 + 파라미터 변주·오프라인 Fallback으로 구현. **검증**: 도메인 일치성·스키마 가드레일·재현성 테스트 | **P1** | ⬜ 대기 |
 | `3.4` | 12/13 | **MITRE ATT&CK 시나리오 확장 & YAML/LLM 커스텀 DSL + Blind Probing** | Ransomware, CI/CD Supply Chain, Cloud IMDS/SSRF, DNS Tunneling, Impossible Travel, Container Escape, 현실적 Blind Probing/오탐 시도(404/403/AccessDenied·무예외 처리) 추가 및 YAML/LLM 기반 커스텀 공격 체인 DSL 로더 구현. **검증**: 시나리오 체인·MITRE 라벨·커스텀 DSL E2E 테스트 | **P1/P2** | ⬜ 대기 |
@@ -140,5 +140,5 @@ flowchart LR
 ## 6. 진행 리마인더 (작업 루프 규칙)
 
 1. 새로운 WBS 항목 시작 전 [docs/WBS.md](file:///home/jaeu1341/42_ARCHSIM/docs/WBS.md)의 상태와 검증 기준을 확인합니다.
-2. 구현 완료 후 **반드시 자동 검증 테스트를 작성·실행**하고 통과 여부를 확인한 뒤에만 `✅ 완료 (YYYY-MM-DD)`로 갱신합니다.
+2. **필수 자가 검증 게이트 (완료 보고 전 강제)**: **코드 작성 → 정상/역공·경계 테스트 실행 → 자체 `/grill-me` 적대적 감사(엣지 입력·오분류·사일런트 에러·데드코드·미사용 반환값 점검) → 발견 결함 전수 수정 & 전수 재테스트 통과(0 결함)**를 확인한 뒤에만 `✅ 완료 (YYYY-MM-DD)`로 갱신합니다.
 3. 완료 후 다음 WBS 항목(`3.1` → `3.2` → `3.3` → ...)을 즉시 상기시킵니다.
