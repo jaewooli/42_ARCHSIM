@@ -18,8 +18,9 @@ from archsim.models import (
 class TopologyContext:
     """Indexes architecture components, fixed IPs/FQDNs, edges, environments, and tags."""
 
-    def __init__(self, spec: ArchitectureSpec) -> None:
+    def __init__(self, spec: ArchitectureSpec, corporate_domain: str | None = None) -> None:
         self.spec = spec
+        self.corporate_domain = corporate_domain
         self.by_id: dict[str, InfraComponent] = {c.id: c for c in spec.components}
         self.by_log_source: dict[LogSourceType, list[InfraComponent]] = {}
         for comp in spec.components:
@@ -37,13 +38,23 @@ class TopologyContext:
     def has_any_asset_type(self, asset_types: tuple[AssetType, ...]) -> bool:
         return any(comp.type in asset_types for comp in self.spec.components)
 
+    def has_any_log_source(self, source: LogSourceType) -> bool:
+        return bool(self.by_log_source.get(source))
+
     def component_context_details(self, comp: InfraComponent | None) -> dict[str, Any]:
         """Build environment, FQDN, and tag metadata for an event's details payload."""
         env = (comp.tags.get("env") if comp else None) or self.default_env()
         ctx_details: dict[str, Any] = {"environment": env}
         if comp is not None:
             if comp.fqdn:
-                ctx_details["dst_fqdn"] = comp.fqdn
+                fqdn = comp.fqdn
+                if (
+                    self.corporate_domain
+                    and self.corporate_domain != "corp.example.com"
+                    and fqdn.endswith(".corp.example.com")
+                ):
+                    fqdn = fqdn[: -len(".corp.example.com")] + f".{self.corporate_domain}"
+                ctx_details["dst_fqdn"] = fqdn
             if comp.tags:
                 ctx_details["component_tags"] = dict(comp.tags)
         return ctx_details

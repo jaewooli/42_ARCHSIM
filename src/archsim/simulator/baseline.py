@@ -6,9 +6,8 @@ from __future__ import annotations
 import hashlib
 import random
 from datetime import datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from archsim.llm_content import ComponentTelemetrySpec, DomainContext, TelemetryPlan
 from archsim.models import (
     ActorCategory,
     ArchitectureSpec,
@@ -20,6 +19,9 @@ from archsim.models import (
     Severity,
 )
 from archsim.simulator.context import TopologyContext
+
+if TYPE_CHECKING:
+    from archsim.llm_content import TelemetryPlan
 
 BENIGN_WIN_OFFICE_PROCS = (
     ("explorer.exe", "chrome.exe", r"C:\Program Files\Google\Chrome\Application\chrome.exe --profile-directory=Default"),
@@ -51,6 +53,13 @@ BENIGN_UNIX_DEV_PROCS = (
     ("zsh", "python3", "python3 -m pytest tests/"),
     ("zsh", "docker", "docker build -t app-service:local ."),
     ("zsh", "ssh", "ssh -i ~/.ssh/id_ed25519 dev@bastion.corp.example.com"),
+)
+
+BENIGN_SECURITY_AGENT_PROCS = (
+    ("systemd", "falcon-sensor", "/opt/CrowdStrike/falcon-sensor --heartbeat"),
+    ("systemd", "osqueryd", "/usr/bin/osqueryd --flagfile=/etc/osquery/osquery.flags"),
+    ("systemd", "trivy", "/usr/local/bin/trivy image --quiet --severity HIGH"),
+    ("systemd", "cspm-scanner", "/opt/secops/cspm-scanner --mode inventory"),
 )
 
 BENIGN_PARTNER_HTTP_PATHS = (
@@ -188,6 +197,66 @@ def _endpoint_meta(actor: MockActor) -> dict[str, Any]:
     }
 
 
+def _clean_comp_slug(comp: InfraComponent | None, fallback: str = "core") -> str:
+    if comp is None:
+        return fallback
+    meta = comp.metadata or {}
+    raw = str(
+        meta.get("terraform_name")
+        or meta.get("k8s_name")
+        or meta.get("compose_service")
+        or comp.id
+    )
+    return raw.strip().lower().replace("_", "-") or fallback
+
+
+def _cloud_ops_for_component(
+    target_comp: InfraComponent | None,
+    comp_plan: ComponentTelemetrySpec,
+    domain_ctx: DomainContext,
+) -> tuple[tuple[str, str], ...]:
+    bucket = comp_plan.storage_bucket
+    prefix = comp_plan.storage_prefixes[0] if comp_plan.storage_prefixes else "config"
+    svc = domain_ctx.service_names[0] if domain_ctx.service_names else "backend"
+    comp_slug = _clean_comp_slug(target_comp)
+
+    if target_comp is None:
+        return ()
+    if target_comp.type == AssetType.OBJECT_STORAGE:
+        return (
+            ("s3:GetObject", f"arn:aws:s3:::{bucket}/{prefix}/settings.json"),
+            ("s3:ListBucket", f"arn:aws:s3:::{bucket}"),
+        )
+    if target_comp.type == AssetType.SECRETS_MANAGER:
+        return (
+            ("secretsmanager:GetSecretValue", f"arn:aws:secretsmanager:ap-northeast-2:123456789012:secret:{svc}/config"),
+            ("kms:Decrypt", "arn:aws:kms:ap-northeast-2:123456789012:key/a1b2c3d4"),
+        )
+    if target_comp.type == AssetType.KUBERNETES:
+        ns = comp_plan.k8s_namespaces[0] if comp_plan.k8s_namespaces else "prod"
+        return (
+            ("eks:DescribeCluster", f"arn:aws:eks:ap-northeast-2:123456789012:cluster/{comp_slug}-{ns}"),
+            ("ecr:GetAuthorizationToken", f"arn:aws:ecr:ap-northeast-2:123456789012:repository/{svc}"),
+        )
+    if target_comp.type == AssetType.CICD:
+        return (
+            ("codebuild:StartBuild", f"arn:aws:codebuild:ap-northeast-2:123456789012:project/{svc}"),
+            ("ecr:GetAuthorizationToken", f"arn:aws:ecr:ap-northeast-2:123456789012:repository/{svc}"),
+            ("sts:AssumeRoleWithWebIdentity", "arn:aws:iam::123456789012:role/GitHubActionsDeploy"),
+        )
+    if target_comp.type == AssetType.CONTAINER_REGISTRY:
+        return (
+            ("ecr:GetAuthorizationToken", f"arn:aws:ecr:ap-northeast-2:123456789012:repository/{svc}"),
+            ("ecr:BatchGetImage", f"arn:aws:ecr:ap-northeast-2:123456789012:repository/{svc}"),
+        )
+    if target_comp.type == AssetType.SERVERLESS:
+        return (
+            ("lambda:InvokeFunction", f"arn:aws:lambda:ap-northeast-2:123456789012:function:{svc}-handler"),
+            ("kms:Decrypt", "arn:aws:kms:ap-northeast-2:123456789012:key/a1b2c3d4"),
+        )
+    return CLOUD_OPS_BY_ASSET_TYPE.get(target_comp.type, ())
+
+
 def generate_baseline_event(
     rng: random.Random,
     spec: ArchitectureSpec,
@@ -201,6 +270,8 @@ def generate_baseline_event(
     src_ip_override: str | None = None,
     telemetry_plan: TelemetryPlan | None = None,
 ) -> SecurityEvent:
+    from archsim.llm_content import ComponentTelemetrySpec, DomainContext
+
     topo = ctx or TopologyContext(spec)
     domain_ctx = telemetry_plan.domain if telemetry_plan is not None else DomainContext()
     if override_target is not None:
@@ -230,9 +301,12 @@ def generate_baseline_event(
     labels: dict[str, Any] = {"is_malicious": False}
 
     if source == LogSourceType.EDR_PROCESS:
-        os_type = actor.endpoint.os_type if actor.endpoint else "windows"
+        is_sec_agent = actor.category == ActorCategory.SECURITY_AGENT
+        os_type = actor.endpoint.os_type if actor.endpoint else "linux"
         is_dev = actor.behavior.privilege_level in ("elevated", "admin")
-        if (
+        if is_sec_agent:
+            parent, proc, cmd = rng.choice(BENIGN_SECURITY_AGENT_PROCS)
+        elif (
             not actor.is_threat
             and actor.category in (ActorCategory.PRIVILEGED_ADMIN, ActorCategory.INTERNAL_DEVELOPER)
             and rng.random() < 0.12
@@ -265,7 +339,9 @@ def generate_baseline_event(
                 labels["anomaly_reason"] = "legitimate_dev_diagnostics"
             severity = Severity.LOW
         else:
-            if os_type == "windows":
+            if actor.endpoint is None:
+                proc_pool = BENIGN_UNIX_DEV_PROCS
+            elif os_type == "windows":
                 proc_pool = BENIGN_WIN_DEV_PROCS if is_dev else BENIGN_WIN_OFFICE_PROCS
             elif os_type == "macos":
                 proc_pool = BENIGN_UNIX_DEV_PROCS if is_dev else BENIGN_MAC_OFFICE_PROCS
@@ -287,9 +363,11 @@ def generate_baseline_event(
         }
 
     elif source == LogSourceType.EDR_NETWORK:
-        os_type = actor.endpoint.os_type if actor.endpoint else "windows"
+        os_type = actor.endpoint.os_type if actor.endpoint else "linux"
         is_dev = actor.behavior.privilege_level in ("elevated", "admin")
-        if os_type == "windows":
+        if actor.category == ActorCategory.SECURITY_AGENT:
+            net_proc = "osqueryd"
+        elif os_type == "windows":
             net_proc = "chrome.exe"
         elif os_type == "macos" and not is_dev:
             net_proc = "Google Chrome"
@@ -310,11 +388,14 @@ def generate_baseline_event(
         }
 
     elif source == LogSourceType.EDR_FILE:
-        os_type = actor.endpoint.os_type if actor.endpoint else "windows"
+        os_type = actor.endpoint.os_type if actor.endpoint else "linux"
         fname = rng.choice(("Q4_Budget.xlsx", "Architecture_Review.pdf", "notes.md", "deploy.yaml", "invoice_042.pdf"))
         event_type = "file_modification"
         action = rng.choice(("file_write", "file_read"))
-        if os_type == "windows":
+        if actor.category == ActorCategory.SECURITY_AGENT:
+            file_path = f"/var/log/secops/{actor.username}-inventory.json"
+            file_proc = "osqueryd"
+        elif os_type == "windows":
             file_path = f"C:\\Users\\{actor.username}\\Documents\\{fname}"
             file_proc = "EXCEL.EXE" if fname.endswith(".xlsx") else "code.exe"
         elif os_type == "macos":
@@ -477,8 +558,9 @@ def generate_baseline_event(
 
     elif source == LogSourceType.CLOUD_AUDIT:
         typical = set(actor.behavior.typical_actions)
-        if target_comp is not None and target_comp.type in CLOUD_OPS_BY_ASSET_TYPE:
-            api_call, resource_arn = rng.choice(CLOUD_OPS_BY_ASSET_TYPE[target_comp.type])
+        comp_ops = _cloud_ops_for_component(target_comp, comp_plan, domain_ctx)
+        if comp_ops:
+            api_call, resource_arn = rng.choice(comp_ops)
         elif "cspm_describe" in typical and rng.random() < 0.5:
             api_call, resource_arn = ("ec2:DescribeInstances", "arn:aws:ec2:ap-northeast-2:123456789012:instance/*")
         elif "iam_assume_role" in typical and rng.random() < 0.5:
@@ -487,6 +569,7 @@ def generate_baseline_event(
             api_call, resource_arn = ("secretsmanager:GetSecretValue", "arn:aws:secretsmanager:ap-northeast-2:123456789012:secret:ci/deploy")
         else:
             api_call, resource_arn = rng.choice(BENIGN_CLOUD_OPS)
+            resource_arn = resource_arn.replace("corp-app-assets", comp_plan.storage_bucket)
         event_type = "cloud_api_audit"
         action = api_call
         details = {

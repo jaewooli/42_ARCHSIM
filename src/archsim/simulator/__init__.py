@@ -5,9 +5,9 @@ from __future__ import annotations
 import random
 from collections import Counter
 from datetime import datetime, timedelta, timezone
+from typing import TYPE_CHECKING
 
 from archsim.llm import LLMClient
-from archsim.llm_content import TelemetryPlan, generate_telemetry_plan
 from archsim.models import (
     ActorCategory,
     ArchitectureSpec,
@@ -18,11 +18,13 @@ from archsim.models import (
     SimulationResult,
     SimulationSummary,
 )
-from archsim.predictor import predict_actors
 from archsim.simulator.baseline import generate_baseline_event, select_weighted_log_source
 from archsim.simulator.context import TopologyContext
 from archsim.simulator.sessions import generate_baseline_session
 from archsim.simulator.threats import generate_threat_chain
+
+if TYPE_CHECKING:
+    from archsim.llm_content import TelemetryPlan
 
 
 def _is_hour_in_range(hour: int, start_hour: int, end_hour: int) -> bool:
@@ -89,6 +91,9 @@ def simulate_telemetry(
     use_llm: bool = True,
     allow_fallback: bool = True,
 ) -> SimulationResult:
+    from archsim.llm_content import generate_telemetry_plan
+    from archsim.predictor import predict_actors
+
     cfg = scale or (prediction.scale_config if prediction else ScaleConfig())
     plan = telemetry_plan or generate_telemetry_plan(
         spec,
@@ -98,7 +103,7 @@ def simulate_telemetry(
     )
     pred = prediction or predict_actors(spec, cfg, domain_context=plan.domain)
     rng = random.Random(cfg.seed + 1000)
-    ctx = TopologyContext(spec)
+    ctx = TopologyContext(spec, corporate_domain=plan.domain.corporate_domain)
 
     start_dt = cfg.start_time or datetime.now(timezone.utc).replace(microsecond=0) - timedelta(minutes=cfg.duration_minutes)
     if start_dt.tzinfo is None:
@@ -134,7 +139,14 @@ def simulate_telemetry(
                 actor.behavior.active_hours_utc,
                 prefer_off_hours=prefer_off_hours,
             )
-            chain_events = generate_threat_chain(rng, spec, actor, chain_ts, ctx=ctx)
+            chain_events = generate_threat_chain(
+                rng,
+                spec,
+                actor,
+                chain_ts,
+                ctx=ctx,
+                telemetry_plan=plan,
+            )
             if chain_events and chain_events[-1].timestamp > end_dt:
                 anchor = start_dt if chain_ts >= end_dt else chain_ts
                 available_sec = max(1, int((end_dt - anchor).total_seconds()))

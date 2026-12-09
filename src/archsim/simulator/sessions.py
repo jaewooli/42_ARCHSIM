@@ -1,11 +1,15 @@
-"""Stateful baseline session sequence generators for realistic multi-step user/workload flows."""
+"""Stateful baseline session sequence generators executing diverse OS-aware EpisodeTemplates."""
 
 from __future__ import annotations
 
+import hashlib
+import ntpath
+import posixpath
 import random
+import re
 from datetime import datetime, timedelta
+from typing import TYPE_CHECKING
 
-from archsim.llm_content import TelemetryPlan
 from archsim.models import (
     ActorCategory,
     ArchitectureSpec,
@@ -16,64 +20,62 @@ from archsim.models import (
 )
 from archsim.simulator.baseline import generate_baseline_event
 from archsim.simulator.context import TopologyContext
+from archsim.simulator.episodes import (
+    EpisodeStep,
+    build_fallback_episodes,
+    select_episode_for_actor,
+)
 
-SESSION_TEMPLATES: dict[ActorCategory, tuple[str, tuple[LogSourceType, ...]]] = {
-    ActorCategory.INTERNAL_EMPLOYEE: (
-        "corporate_workday",
-        (
-            LogSourceType.IDP_AUTH,
-            LogSourceType.VPN_AUTH,
-            LogSourceType.EDR_PROCESS,
-            LogSourceType.EDR_DNS,
-            LogSourceType.EMAIL_SECURITY,
-        ),
-    ),
-    ActorCategory.INTERNAL_DEVELOPER: (
-        "developer_workflow",
-        (
-            LogSourceType.IDP_AUTH,
-            LogSourceType.VPN_AUTH,
-            LogSourceType.SSH_AUTH,
-            LogSourceType.K8S_AUDIT,
-            LogSourceType.CICD_AUDIT,
-        ),
-    ),
-    ActorCategory.PRIVILEGED_ADMIN: (
-        "admin_ops_session",
-        (
-            LogSourceType.IDP_AUTH,
-            LogSourceType.SSH_AUTH,
-            LogSourceType.IAM_AUDIT,
-            LogSourceType.K8S_AUDIT,
-            LogSourceType.DB_AUDIT,
-        ),
-    ),
-    ActorCategory.EXTERNAL_CUSTOMER: (
-        "customer_web_session",
-        (
-            LogSourceType.WAF,
-            LogSourceType.IDP_AUTH,
-            LogSourceType.HTTP_ACCESS,
-            LogSourceType.HTTP_ACCESS,
-        ),
-    ),
-    ActorCategory.CICD_AUTOMATION: (
-        "cicd_deploy_pipeline",
-        (
-            LogSourceType.CICD_AUDIT,
-            LogSourceType.CLOUD_AUDIT,
-            LogSourceType.K8S_AUDIT,
-        ),
-    ),
-    ActorCategory.SERVICE_ACCOUNT: (
-        "service_workload_flow",
-        (
-            LogSourceType.K8S_AUDIT,
-            LogSourceType.DB_AUDIT,
-            LogSourceType.STORAGE_ACCESS,
-        ),
-    ),
-}
+if TYPE_CHECKING:
+    from archsim.llm_content import TelemetryPlan
+
+_ANON_FORBIDDEN_TOKENS = ("orders", "profile", "checkout", "admin", "login", "account", "settings", "password", "token")
+_WIN_EXE_PATH_RE = re.compile(r"^([A-Za-z]:\\.+?\.(?:exe|bat|cmd|ps1|msi|com))(?:\s|$)", re.IGNORECASE)
+_MAC_APP_PATH_RE = re.compile(
+    r"^(/[^\r\n]+?\.app/Contents/MacOS/[^/\r\n]+?)(?:\s+--|\s+-|\s+/|\s+\S+\.\S+|\s*$)"
+)
+_DEV_BINARIES = frozenset({"git.exe", "kubectl.exe", "python.exe", "docker.exe", "ssh.exe", "curl.exe", "powershell.exe", "pwsh.exe"})
+
+
+def _extract_process_name(cmd: str) -> str:
+    stripped = cmd.strip()
+    if not stripped:
+        return "unknown"
+
+    exe_tok: str | None = None
+    if stripped[0] in ('"', "'"):
+        quote = stripped[0]
+        end_idx = stripped.find(quote, 1)
+        if end_idx > 1:
+            exe_tok = stripped[1:end_idx]
+
+    if exe_tok is None:
+        win_match = _WIN_EXE_PATH_RE.match(stripped)
+        if win_match:
+            exe_tok = win_match.group(1)
+        else:
+            mac_match = _MAC_APP_PATH_RE.match(stripped)
+            if mac_match:
+                exe_tok = mac_match.group(1)
+
+    if exe_tok is None:
+        exe_tok = stripped.split(" ", 1)[0]
+
+    if "\\" in exe_tok or (len(exe_tok) >= 2 and exe_tok[1] == ":"):
+        return ntpath.basename(exe_tok) or exe_tok
+    return posixpath.basename(exe_tok) or exe_tok
+
+
+def _resolve_override_parent(os_type: str, proc: str, cmd: str, priv: str) -> str:
+    if os_type == "windows":
+        if priv in ("elevated", "admin") or proc.lower() in _DEV_BINARIES:
+            return "pwsh.exe"
+        return "explorer.exe"
+    if os_type == "macos":
+        if priv in ("elevated", "admin") or not cmd.startswith("/Applications/"):
+            return "zsh"
+        return "launchd"
+    return "bash"
 
 
 def generate_baseline_session(
@@ -88,27 +90,39 @@ def generate_baseline_session(
     telemetry_plan: TelemetryPlan | None = None,
 ) -> list[SecurityEvent]:
     """Generate a correlated multi-step normal session sequence within [start_ts, end_dt]."""
-    template = SESSION_TEMPLATES.get(actor.category)
-    if template is None or max_steps < 2:
+    if max_steps < 2:
         return []
 
-    session_name, raw_steps = template
+    domain = telemetry_plan.domain.corporate_domain if telemetry_plan is not None else "corp.example.com"
+    industry = telemetry_plan.domain.industry if telemetry_plan is not None else "saas"
+    episodes_map = (
+        telemetry_plan.episodes
+        if (telemetry_plan is not None and telemetry_plan.episodes)
+        else build_fallback_episodes(corporate_domain=domain, industry=industry)
+    )
+
+    episode = select_episode_for_actor(rng, actor, episodes_map)
+    if episode is None:
+        return []
+
     allowed = set(actor.log_sources)
-    eligible = [s for s in raw_steps if s in allowed]
+    eligible = [st for st in episode.steps if st.log_source in allowed]
     if len(eligible) < 2:
         return []
 
-    plan: list[tuple[LogSourceType, str]] = []
+    has_idp = any(st.log_source == LogSourceType.IDP_AUTH for st in eligible)
+    plan: list[tuple[EpisodeStep, str]] = []
     injected_idp_retry = False
     seen_idp = False
-    for src in eligible:
+    for ep_step in eligible:
+        src = ep_step.log_source
         if (
             src == LogSourceType.IDP_AUTH
             and not injected_idp_retry
             and len(eligible) + 1 <= max_steps
             and rng.random() < 0.15
         ):
-            plan.append((src, "idp_fail"))
+            plan.append((EpisodeStep(log_source=src, note="idp_retry_fail"), "idp_fail"))
             injected_idp_retry = True
         if src == LogSourceType.VPN_AUTH:
             mode = "vpn_connect"
@@ -116,25 +130,27 @@ def generate_baseline_session(
             mode = "idp_ok"
             seen_idp = True
         elif (
-            session_name == "customer_web_session"
+            actor.category == ActorCategory.EXTERNAL_CUSTOMER
+            and has_idp
             and not seen_idp
             and src in (LogSourceType.WAF, LogSourceType.HTTP_ACCESS)
         ):
             mode = "pre_login_waf"
         else:
             mode = "normal"
-        plan.append((src, mode))
+        plan.append((ep_step, mode))
 
     plan = plan[:max_steps]
     if len(plan) < 2:
         return []
 
-    topo = ctx or TopologyContext(spec)
+    topo = ctx or TopologyContext(spec, corporate_domain=domain)
     corr_id = f"sess-{actor.actor_id}-{session_idx}"
     cur_ts = min(start_ts, end_dt)
     events: list[SecurityEvent] = []
 
-    for step_idx, (src, mode) in enumerate(plan, start=1):
+    for step_idx, (ep_step, mode) in enumerate(plan, start=1):
+        src = ep_step.log_source
         ev = generate_baseline_event(
             rng,
             spec,
@@ -161,9 +177,41 @@ def generate_baseline_session(
             ev.details["http_method"] = "GET"
             ev.details["uri_path"] = "/login"
             ev.details["status_code"] = 200
+        elif mode == "normal":
+            if (
+                ep_step.command_override
+                and src == LogSourceType.EDR_PROCESS
+                and actor.endpoint is not None
+                and episode.os_filter == actor.endpoint.os_type
+            ):
+                cmd = ep_step.command_override.replace("{domain}", domain).replace("{user}", actor.username)
+                proc = _extract_process_name(cmd)
+                ev.details["process_name"] = proc
+                ev.details["parent_process"] = _resolve_override_parent(
+                    actor.endpoint.os_type,
+                    proc,
+                    cmd,
+                    actor.behavior.privilege_level,
+                )
+                ev.details["command_line"] = cmd
+                ev.details["sha256"] = hashlib.sha256(cmd.encode()).hexdigest()
+                ev.labels.pop("is_benign_anomaly", None)
+                ev.labels.pop("anomaly_reason", None)
+                ev.severity = Severity.INFO
+            elif ep_step.uri_override and src in (LogSourceType.HTTP_ACCESS, LogSourceType.WAF):
+                if not ev.labels.get("is_benign_anomaly") and (
+                    actor.behavior.privilege_level != "anonymous"
+                    or (
+                        ev.details.get("http_method") == "GET"
+                        and not any(tok in ep_step.uri_override.lower() for tok in _ANON_FORBIDDEN_TOKENS)
+                    )
+                ):
+                    ev.details["uri_path"] = ep_step.uri_override
 
-        ev.details["session_type"] = session_name
+        ev.details["session_type"] = episode.name
         ev.details["session_step"] = step_idx
+        if ep_step.note:
+            ev.details["episode_note"] = ep_step.note
         events.append(ev)
 
         delta = rng.randint(5, 12) if mode == "idp_fail" else rng.randint(4, 25)

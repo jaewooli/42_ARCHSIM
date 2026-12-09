@@ -9,13 +9,17 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 from archsim.llm import LLMClient, LLMConfig, LLMError, OpenAICompatibleLLMClient
-from archsim.models import ArchitectureSpec, AssetType
+from archsim.models import ArchitectureSpec, AssetType, InfraComponent
+from archsim.simulator.episodes import EpisodeTemplate, build_fallback_episodes, sanitize_episodes
 
 _DOMAIN_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$")
 _SQL_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _K8S_NS_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 _BUCKET_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{1,61}[a-z0-9])$")
+_DEPT_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{1,31}$")
+_SERVICE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,40}$")
+_STORAGE_PREFIX_RE = re.compile(r"^[A-Za-z0-9._/-]{1,80}$")
 _FORBIDDEN_SQL_RE = re.compile(r"\b(?:DROP|TRUNCATE|DELETE|ALTER|GRANT|REVOKE|CREATE|EXEC)\b", re.IGNORECASE)
 _THREAT_LEAK_MARKERS = ("_comp", "ins_", "-hijacked-", "threat_ext_", "malicious", "attacker")
 _PUBLIC_FORBIDDEN_PATH_TOKENS = ("orders", "profile", "checkout", "admin", "login", "account", "settings", "password", "token")
@@ -100,10 +104,11 @@ class ComponentTelemetrySpec(BaseModel):
 
 
 class TelemetryPlan(BaseModel):
-    """Complete domain & per-component content plan consumed by predictors and simulators."""
+    """Complete domain, component, and baseline episode content plan consumed by predictors and simulators."""
 
     domain: DomainContext = Field(default_factory=DomainContext)
     components: dict[str, ComponentTelemetrySpec] = Field(default_factory=dict)
+    episodes: dict[str, list[EpisodeTemplate]] = Field(default_factory=dict)
     source: Literal["llm", "fallback"] = "fallback"
 
 
@@ -294,6 +299,18 @@ Given an infrastructure architecture specification, return a SINGLE JSON object 
       "storage_prefixes": ["prefix/sub", ...],
       "k8s_namespaces": ["lowercase-ns", ...]
     }
+  },
+  "episodes": {
+    "<baseline_actor_category>": [
+      {
+        "name": "lowercase_snake_case",
+        "os_filter": "any | windows | macos | linux",
+        "steps": [
+          {"log_source": "idp_auth", "note": "step_label"},
+          {"log_source": "edr_process", "note": "app_run", "command_override": "optional OS-matched command"}
+        ]
+      }
+    ]
   }
 }
 
@@ -302,7 +319,8 @@ Strict rules:
 - `http_public_paths` MUST use ONLY method "GET" and safe unauthenticated endpoints (never /orders, /profile, /checkout, /admin, /login).
 - `db_read_queries` MUST use ONLY "SELECT" (no DROP, DELETE, TRUNCATE, ALTER, or semicolons in middle).
 - `db_write_queries` MUST use ONLY "INSERT" or "UPDATE".
-- Never include words like malicious, attacker, hijacked, or threat labels in domains or service names.
+- `episodes` MUST use ONLY baseline actor categories (never threat categories) and at least 2 valid steps per episode; only set `command_override` on `edr_process` when `os_filter` is "windows", "macos", or "linux".
+- Never include words like malicious, attacker, hijacked, or threat labels in domains, service names, or episodes.
 Return ONLY raw JSON without markdown fences."""
 
 
@@ -323,6 +341,17 @@ def _slug_identifier(raw: str, sep: str = "_", fallback: str = "prod_core") -> s
     return cleaned or fallback
 
 
+def _logical_component_name(comp: InfraComponent) -> str:
+    """Prefer clean IaC resource/service name over parser-prefixed component IDs."""
+    meta = comp.metadata or {}
+    return str(
+        meta.get("terraform_name")
+        or meta.get("k8s_name")
+        or meta.get("compose_service")
+        or comp.id
+    )
+
+
 def build_fallback_telemetry_plan(spec: ArchitectureSpec) -> TelemetryPlan:
     """Build a deterministic, domain-aware TelemetryPlan without any LLM call."""
     industry = _detect_industry(spec)
@@ -333,9 +362,9 @@ def build_fallback_telemetry_plan(spec: ArchitectureSpec) -> TelemetryPlan:
     for comp in spec.components:
         cplan = base_comp.model_copy(deep=True)
         if comp.type in (AssetType.DATABASE, AssetType.DATA_WAREHOUSE):
-            cplan.db_name = _slug_identifier(comp.id, sep="_", fallback=base_comp.db_name)[:40]
+            cplan.db_name = _slug_identifier(_logical_component_name(comp), sep="_", fallback=base_comp.db_name)[:40]
         if comp.type == AssetType.OBJECT_STORAGE:
-            raw_bucket = str(comp.metadata.get("terraform_name") or comp.id)
+            raw_bucket = _logical_component_name(comp)
             slug_bucket = _slug_identifier(raw_bucket, sep="-", fallback=base_comp.storage_bucket)[:50]
             if len(slug_bucket) >= 3:
                 cplan.storage_bucket = slug_bucket
@@ -358,7 +387,8 @@ def build_fallback_telemetry_plan(spec: ArchitectureSpec) -> TelemetryPlan:
                 cplan.k8s_namespaces = [ns for ns in merged_ns if _K8S_NS_RE.fullmatch(ns)] or list(base_comp.k8s_namespaces)
         comp_plans[comp.id] = cplan
 
-    return TelemetryPlan(domain=domain, components=comp_plans, source="fallback")
+    episodes = build_fallback_episodes(corporate_domain=domain.corporate_domain, industry=industry)
+    return TelemetryPlan(domain=domain, components=comp_plans, episodes=episodes, source="fallback")
 
 
 def _has_leak_marker(value: str) -> bool:
@@ -469,7 +499,7 @@ def _sanitize_db_queries(
             continue
         if not sql.upper().startswith(f"{op} ") or _FORBIDDEN_SQL_RE.search(sql):
             continue
-        entry = (op, tbl, f"{sql};" if op == "ANALYZE" else sql)
+        entry = (op, tbl, sql)
         if entry not in out:
             out.append(entry)
     return out or list(fallback)
@@ -501,10 +531,10 @@ def _sanitize_telemetry_plan(
         industry=industry,
         corporate_domain=corp_domain,
         customer_email_domain=cust_domain,
-        corp_departments=_sanitize_str_list(raw_dom.get("corp_departments"), fb_dom.corp_departments, pattern=re.compile(r"^[A-Za-z][A-Za-z0-9_-]{1,31}$")),
-        eng_departments=_sanitize_str_list(raw_dom.get("eng_departments"), fb_dom.eng_departments, pattern=re.compile(r"^[A-Za-z][A-Za-z0-9_-]{1,31}$")),
-        admin_departments=_sanitize_str_list(raw_dom.get("admin_departments"), fb_dom.admin_departments, pattern=re.compile(r"^[A-Za-z][A-Za-z0-9_-]{1,31}$")),
-        service_names=_sanitize_str_list(raw_dom.get("service_names"), fb_dom.service_names, pattern=re.compile(r"^[a-z0-9][a-z0-9-]{1,40}$")),
+        corp_departments=_sanitize_str_list(raw_dom.get("corp_departments"), fb_dom.corp_departments, pattern=_DEPT_RE),
+        eng_departments=_sanitize_str_list(raw_dom.get("eng_departments"), fb_dom.eng_departments, pattern=_DEPT_RE),
+        admin_departments=_sanitize_str_list(raw_dom.get("admin_departments"), fb_dom.admin_departments, pattern=_DEPT_RE),
+        service_names=_sanitize_str_list(raw_dom.get("service_names"), fb_dom.service_names, pattern=_SERVICE_NAME_RE),
         sso_apps=_sanitize_str_list(raw_dom.get("sso_apps"), fb_dom.sso_apps),
         git_repos=_sanitize_str_list(raw_dom.get("git_repos"), fb_dom.git_repos, pattern=_REPO_RE),
         email_subjects=_sanitize_str_list(raw_dom.get("email_subjects"), fb_dom.email_subjects),
@@ -537,7 +567,7 @@ def _sanitize_telemetry_plan(
             if isinstance(rc.get("storage_prefixes"), list)
             else None,
             fb_c.storage_prefixes,
-            pattern=re.compile(r"^[A-Za-z0-9._/-]{1,80}$"),
+            pattern=_STORAGE_PREFIX_RE,
         )
         prefixes = [p for p in raw_prefixes if ".." not in p] or list(fb_c.storage_prefixes)
         ns_list = _sanitize_str_list(
@@ -559,7 +589,8 @@ def _sanitize_telemetry_plan(
             k8s_namespaces=ns_list,
         )
 
-    return TelemetryPlan(domain=domain, components=comp_plans, source="llm")
+    episodes = sanitize_episodes(raw.get("episodes"), fallback.episodes)
+    return TelemetryPlan(domain=domain, components=comp_plans, episodes=episodes, source="llm")
 
 
 def generate_telemetry_plan(

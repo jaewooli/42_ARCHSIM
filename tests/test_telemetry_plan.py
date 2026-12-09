@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from typing import Any
 
 import pytest
@@ -82,7 +83,14 @@ def test_mock_llm_one_shot_telemetry_plan_domain_consistency_and_seed_reproducib
         },
     }
     client = _CountingMockLLM(response=mock_payload)
-    cfg = ScaleConfig(preset=ScalePreset.CUSTOM, total_actors=80, threat_ratio=0.1, events_per_actor=8.0, seed=99)
+    cfg = ScaleConfig(
+        preset=ScalePreset.CUSTOM,
+        total_actors=80,
+        threat_ratio=0.1,
+        events_per_actor=8.0,
+        start_time=datetime(2026, 12, 9, 12, 0, tzinfo=timezone.utc),
+        seed=99,
+    )
 
     sim1 = simulate_telemetry(spec, cfg, llm_client=client, use_llm=True)
     assert client.calls == 1
