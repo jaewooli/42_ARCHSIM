@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import socket
 import threading
 from datetime import datetime, timedelta, timezone
@@ -14,6 +15,7 @@ from fastapi.testclient import TestClient
 from typer.testing import CliRunner
 
 from archsim.api.app import app
+from archsim.cli import _parse_host_port
 from archsim.cli import app as cli_app
 from archsim.exporters import export_events, iter_export_lines
 from archsim.exporters.native import (
@@ -22,6 +24,8 @@ from archsim.exporters.native import (
     to_native_record,
     to_okta_record,
 )
+from archsim.exporters.ocsf import to_ocsf_record
+from archsim.exporters.syslog_cef import to_cef_line, to_syslog_line
 from archsim.models import ActorCategory, LogSourceType, ScaleConfig, ScalePreset, SecurityEvent, Severity
 from archsim.parsers import parse_architecture_path
 from archsim.simulator import simulate_telemetry, stream_telemetry
@@ -421,3 +425,173 @@ def test_cli_replay_and_api_native_formats(tmp_path: Path):
     assert r_stream.status_code == 200
     ct_records = [json.loads(line) for line in r_stream.text.splitlines()]
     assert len(ct_records) > 0 and all(rec["eventVersion"] == "1.09" for rec in ct_records)
+
+
+def test_audit_regressions_timestamps_routing_crlf_and_sink_validation():
+    # 1. Non-UTC (+09:00 KST) and naive datetimes convert cleanly to UTC across all exporters
+    kst = timezone(timedelta(hours=9))
+    ev_kst = SecurityEvent(
+        event_id="ev-kst",
+        timestamp=datetime(2026, 12, 9, 21, 0, 0, tzinfo=kst),  # == 12:00:00Z
+        log_source=LogSourceType.STORAGE_ACCESS,
+        vendor="aws_s3",
+        event_type="s3_object",
+        action="GetObject",
+        outcome="success",
+        severity=Severity.INFO,
+        actor_id="act-1",
+        actor_category=ActorCategory.INTERNAL_DEVELOPER,
+        username="dev1",
+        src_ip="10.0.0.5",
+        dst_component="prod-s3",
+        details={"bucket": "prod-s3", "object_key": "exports/a.json"},
+    )
+    ev_naive = SecurityEvent(**{**ev_kst.model_dump(), "timestamp": datetime(2026, 12, 9, 12, 0, 0)})
+    ct_kst = to_cloudtrail_record(ev_kst)
+    assert ct_kst["eventTime"] == "2026-12-09T12:00:00Z"
+    assert ct_kst["requestParameters"] == {"bucketName": "prod-s3", "key": "exports/a.json"}
+    assert "bucket" not in ct_kst["requestParameters"]
+    assert "object_key" not in ct_kst["requestParameters"]
+    assert to_okta_record(ev_kst)["published"] == "2026-12-09T12:00:00Z"
+    assert to_crowdstrike_record(ev_kst)["timestamp"] == to_crowdstrike_record(ev_naive)["timestamp"]
+    assert to_ocsf_record(ev_kst)["time"] == to_ocsf_record(ev_naive)["time"]
+
+    # 2. K8s audit forced to CloudTrail keeps eks.amazonaws.com, VPN stays OCSF in native router,
+    # and Okta anonymous external attacker displays target username prefix instead of 'anonymous'
+    k8s_ev = ev_kst.model_copy(
+        update={
+            "log_source": LogSourceType.K8S_AUDIT,
+            "vendor": "kubernetes_audit",
+            "action": "get:pods",
+            "details": {},
+        }
+    )
+    assert to_cloudtrail_record(k8s_ev)["eventSource"] == "eks.amazonaws.com"
+    assert to_cloudtrail_record(k8s_ev)["eventName"] == "get:pods"
+
+    vpn_ev = ev_kst.model_copy(
+        update={"log_source": LogSourceType.VPN_AUTH, "vendor": "paloalto_globalprotect", "action": "vpn_login", "details": {}}
+    )
+    assert "class_uid" in to_native_record(vpn_ev)
+    assert "eventType" not in to_native_record(vpn_ev)
+
+    okta_anon = ev_kst.model_copy(
+        update={
+            "log_source": LogSourceType.IDP_AUTH,
+            "username": "anonymous",
+            "details": {"target_username": "j.kim@corp.example.com"},
+        }
+    )
+    okta_rec = to_okta_record(okta_anon)
+    assert okta_rec["actor"]["alternateId"] == "j.kim@corp.example.com"
+    assert okta_rec["actor"]["displayName"] == "j.kim"
+
+    # 3. Syslog & CEF sanitize CR/LF in event_type/details/mitre_technique, and UDP 64KB truncation stays valid UTF-8
+    inj_ev = SecurityEvent(
+        event_id="ev-inj",
+        timestamp=_FIXED_TIME,
+        log_source=LogSourceType.HTTP_ACCESS,
+        vendor="nginx",
+        event_type="http_request\r\nFAKE_LOG",
+        action="GET",
+        outcome="blocked",
+        severity=Severity.HIGH,
+        actor_id="act-1",
+        actor_category=ActorCategory.EXTERNAL_ATTACKER,
+        username="anon",
+        src_ip="198.51.100.1",
+        dst_component="web-1",
+        details={"uri_path": "/api?q=" + ("한" * 22000) + "\n<82>1 FAKE"},
+        labels={"is_malicious": True, "mitre_technique": "T1190\r\nFAKE"},
+    )
+    assert "\n" not in to_syslog_line(inj_ev) and "\r" not in to_syslog_line(inj_ev)
+    assert "\n" not in to_cef_line(inj_ev) and "\r" not in to_cef_line(inj_ev)
+    udp_sink = SyslogSink("127.0.0.1", port=5514, protocol="udp", line_format="syslog")
+    udp_payload = udp_sink._format_event(inj_ev)
+    assert len(udp_payload) <= 64000
+    assert udp_payload.decode("utf-8")  # Must decode cleanly without truncated UTF-8 sequence
+
+    # 4. Splunk HEC HTTP 200 code != 0 raises SinkError & query params preserved
+    sp_bad = SplunkHECSink(
+        "https://splunk.local:8088/?channel=123",
+        token="secret-tok",
+        transport=httpx.MockTransport(lambda req: httpx.Response(200, json={"text": "Invalid index", "code": 7})),
+        sleep_fn=lambda _: None,
+    )
+    assert sp_bad.url == "https://splunk.local:8088/services/collector/event?channel=123"
+    with pytest.raises(SinkError, match="code=7"):
+        sp_bad.send_batch([ev_kst])
+    sp_bad.close()
+    with pytest.raises(SinkError, match="index"):
+        SplunkHECSink("https://splunk.local:8088", token="t", index="   ")
+
+    # 5. OpenSearch index validation, half/conflicting auth validation, and query param preservation
+    with pytest.raises(SinkError, match="index"):
+        OpenSearchSink("https://os.local:9200", index="Invalid Upper/Index")
+    with pytest.raises(SinkError, match="Basic auth"):
+        OpenSearchSink("https://os.local:9200", username="admin")
+    with pytest.raises(SinkError, match="not both"):
+        OpenSearchSink("https://os.local:9200", api_key="k", username="admin", password="pw")
+    os_q = OpenSearchSink(
+        "https://os.local:9200/prefix?refresh=true",
+        transport=httpx.MockTransport(lambda req: httpx.Response(200, json={"errors": False, "items": []})),
+    )
+    assert os_q.url == "https://os.local:9200/prefix/_bulk?refresh=true"
+    os_q.close()
+
+    # 6. replay_events rejects NaN / inf speed and max_sleep_seconds
+    with pytest.raises(ValueError, match="speed"):
+        replay_events([], udp_sink, speed=math.nan)
+    with pytest.raises(ValueError, match="max_sleep_seconds"):
+        replay_events([], udp_sink, max_sleep_seconds=math.inf)
+
+    # 7. IPv6 parsing & CLI syslog format guard
+    assert _parse_host_port("[::1]:5514") == ("::1", 5514)
+    assert _parse_host_port("[::1]") == ("::1", 514)
+    with pytest.raises(SinkError, match="brackets"):
+        _parse_host_port("::1:5514")
+
+    runner = CliRunner()
+    bad_fmt = runner.invoke(
+        cli_app,
+        [
+            "replay",
+            str(EXAMPLES / "enterprise_saas.yaml"),
+            "--no-llm",
+            "--sink",
+            "syslog-udp",
+            "--target",
+            "127.0.0.1:5514",
+            "--format",
+            "cloudtrail",
+        ],
+    )
+    assert bad_fmt.exit_code == 1
+    assert "Sink Error" in bad_fmt.output
+
+    # IPv6 UDP loopback smoke test when supported by kernel
+    try:
+        ipv6_srv = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+    except OSError:
+        return
+    try:
+        ipv6_srv.bind(("::1", 0))
+    except OSError:
+        ipv6_srv.close()
+        return
+    port6 = ipv6_srv.getsockname()[1]
+    got6: list[bytes] = []
+
+    def _recv6() -> None:
+        ipv6_srv.settimeout(2.0)
+        data, _ = ipv6_srv.recvfrom(65535)
+        got6.append(data)
+
+    t6 = threading.Thread(target=_recv6, daemon=True)
+    t6.start()
+    try:
+        rep6 = replay_events([ev_kst], SyslogSink("::1", port=port6, protocol="udp"))
+        t6.join(timeout=2.0)
+    finally:
+        ipv6_srv.close()
+    assert rep6.events_sent == 1 and len(got6) == 1

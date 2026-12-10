@@ -448,8 +448,8 @@ class TelemetryStream(Iterable[SecurityEvent]):
                 self._finalize_summary()
             return
 
-        spill_dir = tempfile.TemporaryDirectory(prefix="archsim_stream_")
-        tmp_root = Path(spill_dir.name)
+        spill_dir: tempfile.TemporaryDirectory[str] | None = None
+        tmp_root: Path | None = None
         spill_paths: list[Path] = []
         buffer: list[tuple[datetime, int, SecurityEvent]] = []
         seq_idx = 0
@@ -473,6 +473,10 @@ class TelemetryStream(Iterable[SecurityEvent]):
                     buffer.append((ev.timestamp, seq_idx, ev))
                     seq_idx += 1
                     if len(buffer) >= self.chunk_size:
+                        if spill_dir is None:
+                            spill_dir = tempfile.TemporaryDirectory(prefix="archsim_stream_")
+                            tmp_root = Path(spill_dir.name)
+                        assert tmp_root is not None
                         spill_path = tmp_root / f"chunk_{len(spill_paths):05d}.ndjson"
                         _write_spill_chunk(spill_path, buffer)
                         spill_paths.append(spill_path)
@@ -485,6 +489,7 @@ class TelemetryStream(Iterable[SecurityEvent]):
                     yield ev
                 buffer.clear()
             else:
+                assert tmp_root is not None
                 if buffer:
                     spill_path = tmp_root / f"chunk_{len(spill_paths):05d}.ndjson"
                     _write_spill_chunk(spill_path, buffer)
@@ -496,7 +501,8 @@ class TelemetryStream(Iterable[SecurityEvent]):
                     yield ev
         finally:
             self._finalize_summary()
-            spill_dir.cleanup()
+            if spill_dir is not None:
+                spill_dir.cleanup()
 
 
 def stream_telemetry(

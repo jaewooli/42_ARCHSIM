@@ -2,10 +2,17 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from typing import Any
 
 from archsim.exporters.ocsf import to_ocsf_record
 from archsim.models import ActorCategory, LogSourceType, SecurityEvent, Severity
+
+
+def _to_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
 
 _SERVICE_ACTORS = frozenset(
     {
@@ -25,7 +32,10 @@ def _attach_ground_truth(record: dict[str, Any], event: SecurityEvent, strip_lab
 def to_cloudtrail_record(event: SecurityEvent, strip_labels: bool = False) -> dict[str, Any]:
     """Convert a SecurityEvent to AWS CloudTrail v1.09 record format."""
     api_op = str(event.details.get("api_operation") or event.action)
-    if ":" in api_op:
+    if event.log_source == LogSourceType.K8S_AUDIT:
+        event_source = "eks.amazonaws.com"
+        op_name = api_op
+    elif ":" in api_op:
         svc_prefix, op_name = api_op.split(":", 1)
         event_source = f"{svc_prefix.lower()}.amazonaws.com"
     elif event.log_source == LogSourceType.STORAGE_ACCESS:
@@ -48,14 +58,17 @@ def to_cloudtrail_record(event: SecurityEvent, strip_labels: bool = False) -> di
         "userName": event.username,
     }
 
-    req_params = {
-        k: v
-        for k, v in event.details.items()
-        if k
-        in (
-            "bucket",
+    req_params: dict[str, Any] = {}
+    for k, v in event.details.items():
+        if v is None:
+            continue
+        if k == "bucket":
+            req_params.setdefault("bucketName", v)
+        elif k == "object_key":
+            req_params.setdefault("key", v)
+        elif k in (
             "bucketName",
-            "object_key",
+            "key",
             "resource_arn",
             "role_arn",
             "policy_arn",
@@ -64,16 +77,13 @@ def to_cloudtrail_record(event: SecurityEvent, strip_labels: bool = False) -> di
             "secret_ids_accessed",
             "assumed_role",
             "target_user",
-        )
-        and v is not None
-    }
-    if event.details.get("bucket") and "bucketName" not in req_params:
-        req_params["bucketName"] = event.details["bucket"]
+        ):
+            req_params[k] = v
 
     record: dict[str, Any] = {
         "eventVersion": "1.09",
         "userIdentity": user_identity,
-        "eventTime": event.timestamp.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "eventTime": _to_utc(event.timestamp).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "eventSource": event_source,
         "eventName": op_name,
         "awsRegion": str(event.details.get("region") or "ap-northeast-2"),
@@ -81,7 +91,7 @@ def to_cloudtrail_record(event: SecurityEvent, strip_labels: bool = False) -> di
         "userAgent": str(event.details.get("user_agent") or "aws-sdk-python/1.34"),
         "requestParameters": req_params or {"targetComponent": event.dst_component},
         "responseElements": None,
-        "readOnly": op_name.lower().startswith(("get", "list", "describe", "select", "watch")),
+        "readOnly": op_name.lower().startswith(("get", "list", "describe", "select", "watch", "head", "lookup")),
         "eventID": event.event_id,
         "eventType": "AwsApiCall",
         "recipientAccountId": "123456789012",
@@ -123,11 +133,16 @@ def to_okta_record(event: SecurityEvent, strip_labels: bool = False) -> dict[str
         okta_type = f"system.{event.log_source.value}.{event.action}"
 
     target_user = str(event.details.get("target_username") or event.username)
+    display_name = (
+        target_user.split("@")[0]
+        if event.details.get("target_username") and event.username == "anonymous"
+        else event.username
+    )
     app_name = str(event.details.get("app_name") or event.dst_component)
 
     record: dict[str, Any] = {
         "uuid": event.event_id,
-        "published": event.timestamp.isoformat(),
+        "published": _to_utc(event.timestamp).isoformat().replace("+00:00", "Z"),
         "eventType": okta_type,
         "version": "0",
         "severity": sev_map[event.severity],
@@ -137,7 +152,7 @@ def to_okta_record(event: SecurityEvent, strip_labels: bool = False) -> dict[str
             "id": event.actor_id,
             "type": "User",
             "alternateId": target_user,
-            "displayName": event.username,
+            "displayName": display_name,
         },
         "client": {
             "ipAddress": event.src_ip,
@@ -199,7 +214,7 @@ def to_crowdstrike_record(event: SecurityEvent, strip_labels: bool = False) -> d
     record: dict[str, Any] = {
         "cid": "0123456789abcdef0123456789abcdef",
         "aid": event.edr_agent_id or f"aid-{event.actor_id}",
-        "timestamp": str(int(event.timestamp.timestamp() * 1000)),
+        "timestamp": str(int(_to_utc(event.timestamp).timestamp() * 1000)),
         "event_simpleName": simple_name,
         "event_platform": platform_map.get(os_type, "Lin"),
         "ComputerName": event.hostname or event.dst_component,
@@ -226,7 +241,7 @@ def to_crowdstrike_record(event: SecurityEvent, strip_labels: bool = False) -> d
     if event.details.get("query_name"):
         record["DomainName"] = event.details["query_name"]
         record["RequestType"] = str(event.details.get("query_type") or "A")
-    if event.details.get("dst_domain"):
+    elif event.details.get("dst_domain"):
         record["DomainName"] = event.details["dst_domain"]
     if event.log_source == LogSourceType.EDR_NETWORK:
         record["RemoteAddressIP4"] = event.dst_ip or ""
@@ -239,7 +254,7 @@ def to_native_record(event: SecurityEvent, strip_labels: bool = False) -> dict[s
     """Route a SecurityEvent to its vendor-native format (CloudTrail/Okta/CrowdStrike), else OCSF."""
     if event.log_source in (LogSourceType.CLOUD_AUDIT, LogSourceType.IAM_AUDIT, LogSourceType.STORAGE_ACCESS):
         return to_cloudtrail_record(event, strip_labels=strip_labels)
-    if event.log_source in (LogSourceType.IDP_AUTH, LogSourceType.VPN_AUTH):
+    if event.log_source == LogSourceType.IDP_AUTH:
         return to_okta_record(event, strip_labels=strip_labels)
     if event.log_source in (
         LogSourceType.EDR_PROCESS,

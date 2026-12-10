@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import json
+import math
+import re
 import socket
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable
 from datetime import datetime
 from typing import Any, Literal
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlunparse
 
 import httpx
 from pydantic import BaseModel, Field, SecretStr
@@ -38,12 +40,27 @@ class SinkDeliveryReport(BaseModel):
     errors: list[str] = Field(default_factory=list)
 
 
+_OPENSEARCH_INDEX_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,254}$")
+
+
 def _validate_http_url(url: str) -> str:
     cleaned = url.strip()
     parsed = urlparse(cleaned)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         raise SinkError(f"Invalid HTTP(S) sink URL '{url}'. Expected http:// or https:// URL.")
     return cleaned
+
+
+def _append_url_path(url: str, suffix: str, *, only_if_root: bool = False) -> str:
+    """Append a path suffix cleanly to a validated HTTP(S) URL while preserving query params."""
+    parsed = urlparse(url)
+    path = parsed.path or ""
+    if only_if_root:
+        new_path = suffix if path in ("", "/") else path
+    else:
+        stripped = path.rstrip("/")
+        new_path = path if stripped.endswith(suffix) else f"{stripped}{suffix}"
+    return urlunparse(parsed._replace(path=new_path))
 
 
 def _scrub_secrets(text: str, secrets: tuple[str, ...]) -> str:
@@ -135,14 +152,21 @@ class SyslogSink(TelemetrySink):
         self.sink_type = f"syslog-{protocol}"
         self.target = f"{cleaned_host}:{port}"
         self._sock: socket.socket | None = None
+        self._udp_target: tuple[Any, ...] | None = None
 
     def _ensure_socket(self) -> socket.socket:
         if self._sock is not None:
             return self._sock
         if self.protocol == "udp":
-            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                infos = socket.getaddrinfo(self.host, self.port, type=socket.SOCK_DGRAM)
+            except OSError as exc:
+                raise SinkError(f"Failed to resolve UDP syslog sink {self.target}: {exc}") from exc
+            family, socktype, proto, _, sockaddr = infos[0]
+            sock = socket.socket(family, socktype, proto)
             sock.settimeout(self.timeout_seconds)
             self._sock = sock
+            self._udp_target = sockaddr
             return sock
         try:
             sock = socket.create_connection((self.host, self.port), timeout=self.timeout_seconds)
@@ -159,7 +183,9 @@ class SyslogSink(TelemetrySink):
         )
         if self.protocol == "udp":
             raw = line.encode("utf-8")
-            return raw[:64000] if len(raw) > 64000 else raw
+            if len(raw) > 64000:
+                return raw[:64000].decode("utf-8", errors="ignore").encode("utf-8")
+            return raw
         return (line + "\n").encode("utf-8")
 
     def send_batch(self, events: list[SecurityEvent]) -> tuple[int, int, list[str]]:
@@ -169,10 +195,11 @@ class SyslogSink(TelemetrySink):
         sock = self._ensure_socket()
 
         if self.protocol == "udp":
+            target_addr = self._udp_target or (self.host, self.port)
             for ev in events:
                 payload = self._format_event(ev)
                 try:
-                    sent = sock.sendto(payload, (self.host, self.port))
+                    sent = sock.sendto(payload, target_addr)
                     total_bytes += sent
                 except OSError as exc:
                     raise SinkError(f"UDP syslog send failed for {self.target}: {exc}") from exc
@@ -198,6 +225,7 @@ class SyslogSink(TelemetrySink):
             except OSError:
                 pass
             self._sock = None
+        self._udp_target = None
 
 
 class SplunkHECSink(TelemetrySink):
@@ -220,16 +248,17 @@ class SplunkHECSink(TelemetrySink):
         sleep_fn: Callable[[float], Any] = time.sleep,
     ) -> None:
         base_url = _validate_http_url(url)
-        parsed = urlparse(base_url)
-        if parsed.path in ("", "/"):
-            base_url = base_url.rstrip("/") + "/services/collector/event"
+        hec_url = _append_url_path(base_url, "/services/collector/event", only_if_root=True)
         sec_token = token if isinstance(token, SecretStr) else SecretStr(token.strip())
         if not sec_token.get_secret_value():
             raise SinkError("Splunk HEC token must not be empty.")
+        cleaned_index = index.strip()
+        if not cleaned_index:
+            raise SinkError("Splunk HEC index must not be empty.")
 
-        self.url = base_url
+        self.url = hec_url
         self._token = sec_token
-        self.index = index
+        self.index = cleaned_index
         self.sourcetype = sourcetype
         self.source = source
         self.export_format = export_format
@@ -237,7 +266,7 @@ class SplunkHECSink(TelemetrySink):
         self.max_retries = max(0, max_retries)
         self._sleep_fn = sleep_fn
         self.sink_type = "splunk-hec"
-        self.target = base_url
+        self.target = hec_url
         self._client = httpx.Client(
             verify=verify_tls,
             timeout=timeout_seconds,
@@ -271,7 +300,7 @@ class SplunkHECSink(TelemetrySink):
             "Authorization": f"Splunk {secret}",
             "Content-Type": "application/json",
         }
-        _post_with_retries(
+        resp = _post_with_retries(
             self._client,
             self.url,
             content=body,
@@ -280,6 +309,16 @@ class SplunkHECSink(TelemetrySink):
             sleep_fn=self._sleep_fn,
             secrets=(secret,),
         )
+        try:
+            payload = resp.json()
+        except ValueError:
+            payload = None
+        if isinstance(payload, dict) and payload.get("code", 0) != 0:
+            detail = _scrub_secrets(
+                f"Splunk HEC error code={payload.get('code')}: {payload.get('text', '')}",
+                (secret,),
+            )
+            raise SinkError(detail)
         return len(body), 0, []
 
     def close(self) -> None:
@@ -305,23 +344,38 @@ class OpenSearchSink(TelemetrySink):
         transport: httpx.BaseTransport | None = None,
         sleep_fn: Callable[[float], Any] = time.sleep,
     ) -> None:
-        base_url = _validate_http_url(url).rstrip("/")
-        bulk_url = base_url if base_url.endswith("/_bulk") else f"{base_url}/_bulk"
-        if not index.strip():
-            raise SinkError("OpenSearch index name must not be empty.")
+        base_url = _validate_http_url(url)
+        bulk_url = _append_url_path(base_url, "/_bulk", only_if_root=False)
+        cleaned_index = index.strip()
+        if not _OPENSEARCH_INDEX_RE.fullmatch(cleaned_index):
+            raise SinkError(
+                f"Invalid OpenSearch index name '{index}'. Expected lowercase alphanumeric/._- starting with [a-z0-9]."
+            )
 
         self.url = bulk_url
-        self.index = index.strip()
+        self.index = cleaned_index
         self._api_key = (
             api_key
             if isinstance(api_key, SecretStr) or api_key is None
             else SecretStr(api_key.strip())
         )
+        if self._api_key is not None and not self._api_key.get_secret_value():
+            raise SinkError("OpenSearch API key must not be empty.")
+
+        cleaned_user = username.strip() if username is not None else None
         self._password = (
             password
             if isinstance(password, SecretStr) or password is None
             else SecretStr(password)
         )
+        pwd_val = self._password.get_secret_value() if self._password is not None else ""
+        if (username is not None and not cleaned_user) or (password is not None and not pwd_val):
+            raise SinkError("OpenSearch Basic auth requires both non-empty username and password.")
+        if bool(cleaned_user) != bool(pwd_val):
+            raise SinkError("OpenSearch Basic auth requires both username and password.")
+        if self._api_key is not None and cleaned_user:
+            raise SinkError("Specify either OpenSearch API key or Basic auth (username/password), not both.")
+
         self.export_format = export_format
         self.strip_labels = strip_labels
         self.max_retries = max(0, max_retries)
@@ -329,9 +383,7 @@ class OpenSearchSink(TelemetrySink):
         self.sink_type = "opensearch"
         self.target = bulk_url
 
-        auth = None
-        if username and self._password is not None:
-            auth = (username, self._password.get_secret_value())
+        auth = (cleaned_user, pwd_val) if cleaned_user and pwd_val else None
         self._client = httpx.Client(
             verify=verify_tls,
             timeout=timeout_seconds,
@@ -414,12 +466,12 @@ def replay_events(
     sleep_fn: Callable[[float], Any] = time.sleep,
 ) -> SinkDeliveryReport:
     """Replay or burst-ship streaming events into a SIEM sink in bounded O(batch_size) memory."""
-    if speed < 0:
-        raise ValueError("speed must be >= 0 (0 for burst, >0 for timed replay).")
+    if not math.isfinite(speed) or speed < 0:
+        raise ValueError("speed must be a finite number >= 0 (0 for burst, >0 for timed replay).")
     if batch_size < 1:
         raise ValueError("batch_size must be >= 1.")
-    if max_sleep_seconds < 0:
-        raise ValueError("max_sleep_seconds must be >= 0.")
+    if not math.isfinite(max_sleep_seconds) or max_sleep_seconds < 0:
+        raise ValueError("max_sleep_seconds must be a finite number >= 0.")
 
     t0 = time.monotonic()
     events_sent = 0

@@ -326,6 +326,25 @@ def _parse_host_port(target: str, default_port: int = 514) -> tuple[str, int]:
     cleaned = target.strip()
     if not cleaned:
         raise SinkError("Syslog target must not be empty.")
+    if cleaned.startswith("["):
+        end_idx = cleaned.find("]")
+        if end_idx == -1:
+            raise SinkError(f"Invalid IPv6 Syslog target '{target}': missing closing ']'.")
+        host = cleaned[1:end_idx].strip()
+        if not host:
+            raise SinkError(f"Empty host in Syslog target '{target}'.")
+        rest = cleaned[end_idx + 1 :]
+        if not rest:
+            return host, default_port
+        if rest.startswith(":"):
+            try:
+                port = int(rest[1:])
+            except ValueError as exc:
+                raise SinkError(f"Invalid Syslog port in target '{target}'.") from exc
+            return host, port
+        raise SinkError(f"Invalid Syslog target '{target}'. Expected '[host]:port'.")
+    if cleaned.count(":") > 1:
+        raise SinkError("IPv6 syslog targets must wrap the host in brackets, e.g. '[::1]:514'.")
     if ":" in cleaned:
         host, raw_port = cleaned.rsplit(":", 1)
         try:
@@ -340,7 +359,7 @@ def _build_sink(
     sink_kind: SinkKind,
     target: str,
     *,
-    export_fmt: ExportFormat,
+    export_fmt: Optional[ExportFormat],
     strip_labels: bool,
     token: Optional[str],
     username: Optional[str],
@@ -349,9 +368,14 @@ def _build_sink(
     verify_tls: bool,
 ) -> TelemetrySink:
     if sink_kind in ("syslog-udp", "syslog-tcp"):
+        resolved_fmt = export_fmt or "syslog"
+        if resolved_fmt not in ("syslog", "cef"):
+            raise SinkError(
+                f"Syslog sink only supports 'syslog' or 'cef' formats, got '{resolved_fmt}'."
+            )
         host, port = _parse_host_port(target)
         proto = "udp" if sink_kind == "syslog-udp" else "tcp"
-        line_fmt = "cef" if export_fmt == "cef" else "syslog"
+        line_fmt = "cef" if resolved_fmt == "cef" else "syslog"
         return SyslogSink(host=host, port=port, protocol=proto, line_format=line_fmt, strip_labels=strip_labels)
     if sink_kind == "splunk-hec":
         hec_token = token or os.environ.get("SPLUNK_HEC_TOKEN") or ""
@@ -359,20 +383,30 @@ def _build_sink(
             url=target,
             token=hec_token,
             index=index,
-            export_format=export_fmt,
+            export_format=export_fmt or "ocsf",
             strip_labels=strip_labels,
             verify_tls=verify_tls,
         )
     if sink_kind == "opensearch":
-        api_key = token or os.environ.get("OPENSEARCH_API_KEY")
-        os_pwd = password or os.environ.get("OPENSEARCH_PASSWORD")
+        if username is not None or password is not None:
+            api_key = token
+            os_user = username
+            os_pwd = password
+        else:
+            api_key = token or os.environ.get("OPENSEARCH_API_KEY")
+            if api_key:
+                os_user = None
+                os_pwd = None
+            else:
+                os_user = os.environ.get("OPENSEARCH_USERNAME")
+                os_pwd = os.environ.get("OPENSEARCH_PASSWORD") if os_user else None
         return OpenSearchSink(
             url=target,
             index=index,
             api_key=api_key,
-            username=username,
+            username=os_user,
             password=os_pwd,
-            export_format=export_fmt,
+            export_format=export_fmt or "ocsf",
             strip_labels=strip_labels,
             verify_tls=verify_tls,
         )
@@ -394,7 +428,12 @@ def cmd_replay(
     scenario_prompt: Optional[str] = typer.Option(None, "--scenario-prompt", help="Natural-language prompt for custom attack scenario."),
     duration: int = typer.Option(60, "--duration", "-d", help="Simulation window in minutes."),
     events_per_actor: float = typer.Option(4.0, "--events-per-actor", help="Average baseline events per actor."),
-    export_fmt: ExportFormat = typer.Option("ocsf", "--format", "-f", help="Event payload format (ocsf|syslog|cef|native|cloudtrail|okta|crowdstrike|ndjson)."),
+    export_fmt: Optional[ExportFormat] = typer.Option(
+        None,
+        "--format",
+        "-f",
+        help="Event payload format (defaults to 'syslog' for syslog sinks, 'ocsf' for HTTP sinks).",
+    ),
     strip_labels: bool = typer.Option(False, "--strip-labels", help="Omit ground-truth labels before sending to SIEM."),
     token: Optional[str] = typer.Option(None, "--token", help="Splunk HEC token or OpenSearch API key."),
     username: Optional[str] = typer.Option(None, "--username", help="OpenSearch Basic auth username."),
@@ -427,7 +466,14 @@ def cmd_replay(
         seed=seed,
     )
     try:
-        sink_client = _build_sink(
+        stream = stream_telemetry(
+            spec,
+            cfg,
+            use_llm=use_llm,
+            allow_fallback=not strict_llm,
+            custom_scenarios=custom_map or None,
+        )
+        with _build_sink(
             sink,
             target,
             export_fmt=export_fmt,
@@ -437,21 +483,14 @@ def cmd_replay(
             password=password,
             index=index,
             verify_tls=not insecure,
-        )
-        stream = stream_telemetry(
-            spec,
-            cfg,
-            use_llm=use_llm,
-            allow_fallback=not strict_llm,
-            custom_scenarios=custom_map or None,
-        )
-        report = replay_events(
-            stream,
-            sink_client,
-            speed=speed,
-            batch_size=batch_size,
-            max_sleep_seconds=max_sleep,
-        )
+        ) as sink_client:
+            report = replay_events(
+                stream,
+                sink_client,
+                speed=speed,
+                batch_size=batch_size,
+                max_sleep_seconds=max_sleep,
+            )
     except LLMError as exc:
         console.print(f"[bold red]LLM Error:[/bold red] {exc}")
         raise typer.Exit(code=1) from exc
@@ -469,6 +508,8 @@ def cmd_replay(
     )
     if report.failed_events > 0:
         console.print(f"[yellow]Partial failures:[/yellow] {'; '.join(report.errors[:3])}")
+    if report.events_sent == 0 and report.failed_events > 0:
+        raise typer.Exit(code=1)
 
 
 @app.command("catalog")

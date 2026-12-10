@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class AssetType(str, Enum):
@@ -159,6 +159,13 @@ class ScaleConfig(BaseModel):
     start_time: Optional[datetime] = None
     seed: int = 42
 
+    @field_validator("start_time", mode="after")
+    @classmethod
+    def _normalize_start_time_utc(cls, v: Optional[datetime]) -> Optional[datetime]:
+        if v is not None and v.tzinfo is None:
+            return v.replace(tzinfo=timezone.utc)
+        return v
+
 
 class ActorCohortPrediction(BaseModel):
     category: ActorCategory
@@ -251,6 +258,13 @@ class SecurityEvent(BaseModel):
     details: dict[str, Any] = Field(default_factory=dict)
     correlation_id: Optional[str] = None
     labels: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("timestamp", mode="after")
+    @classmethod
+    def _normalize_timestamp_utc(cls, v: datetime) -> datetime:
+        if v.tzinfo is None:
+            return v.replace(tzinfo=timezone.utc)
+        return v
 
 
 class SimulationSummary(BaseModel):

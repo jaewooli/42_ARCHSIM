@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Iterator
 from typing import Any, Optional
 
 import yaml
@@ -13,7 +14,7 @@ from archsim import __version__
 from archsim.catalog import ACTOR_DISPLAY_NAMES, ASSET_CATALOG, ATTACK_SCENARIOS, SCALE_PRESET_TOTALS
 from archsim.exporters import ExportFormat, event_to_record, export_events, iter_export_lines
 from archsim.llm import LLMConfig, LLMError
-from archsim.models import ArchitectureSpec, ScaleConfig
+from archsim.models import ArchitectureSpec, ScaleConfig, SecurityEvent
 from archsim.parsers import InputFormat, parse_architecture_text
 from archsim.parsers.base import enrich_architecture
 from archsim.predictor import predict_actors
@@ -71,6 +72,7 @@ class SimulateRequest(BaseModel):
 
 
 class StreamSimulateRequest(SimulateRequest):
+    max_events_returned: Optional[int] = Field(default=None, ge=1, le=1_000_000)
     sort_events: bool = True
     chunk_size: int = Field(default=10000, ge=100, le=200000)
 
@@ -299,6 +301,20 @@ def api_simulate(req: SimulateRequest) -> dict[str, Any]:
     return response
 
 
+def _iter_limited(events: Iterable[SecurityEvent], limit: int | None) -> Iterator[SecurityEvent]:
+    """Yield up to `limit` events (or all if None) while closing the underlying iterator cleanly."""
+    it = iter(events)
+    try:
+        for idx, ev in enumerate(it):
+            if limit is not None and idx >= limit:
+                break
+            yield ev
+    finally:
+        close_fn = getattr(it, "close", None)
+        if callable(close_fn):
+            close_fn()
+
+
 @app.post("/api/v1/simulate/stream")
 def api_simulate_stream(req: StreamSimulateRequest) -> StreamingResponse:
     spec = _resolve_spec(req)
@@ -336,6 +352,10 @@ def api_simulate_stream(req: StreamSimulateRequest) -> StreamingResponse:
         "cef": "text/plain; charset=utf-8",
     }
     return StreamingResponse(
-        iter_export_lines(stream, fmt=req.export_format, strip_labels=req.strip_labels),
+        iter_export_lines(
+            _iter_limited(stream, req.max_events_returned),
+            fmt=req.export_format,
+            strip_labels=req.strip_labels,
+        ),
         media_type=media_types[req.export_format],
     )

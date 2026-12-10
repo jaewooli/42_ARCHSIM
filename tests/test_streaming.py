@@ -245,3 +245,34 @@ def test_cli_and_api_streaming_endpoints(tmp_path: Path):
         json={"content": "WAF and EKS", "strict_llm": True},
     )
     assert r_strict.status_code == 502
+
+
+def test_stream_honors_max_events_returned_and_skips_disk_temp_in_memory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    # Ensure in-memory streaming (when events < chunk_size) creates ZERO temp directories
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    spec = parse_architecture_path(EXAMPLES / "enterprise_saas.yaml")
+    tiny_cfg = ScaleConfig(preset=ScalePreset.TINY, events_per_actor=2.0, start_time=_FIXED_TIME, seed=5)
+    before_dirs = list(tmp_path.iterdir())
+    events = list(stream_telemetry(spec, tiny_cfg, use_llm=False, chunk_size=10000))
+    assert len(events) > 0
+    assert list(tmp_path.iterdir()) == before_dirs
+
+    # FastAPI POST /api/v1/simulate/stream respects max_events_returned and leaves zero spill dirs
+    client = TestClient(app)
+    resp = client.post(
+        "/api/v1/simulate/stream",
+        json={
+            "content": "WAF, EKS, and Postgres DB",
+            "format": "natural_language",
+            "export_format": "ndjson",
+            "max_events_returned": 5,
+            "chunk_size": 100,
+            "scale": {"total_actors": 30, "events_per_actor": 4, "seed": 9},
+            "use_llm": False,
+        },
+    )
+    assert resp.status_code == 200
+    assert len(resp.text.splitlines()) == 5
+    assert [p for p in tmp_path.iterdir() if p.name.startswith("archsim_stream_")] == []

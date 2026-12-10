@@ -52,30 +52,35 @@ def _syslog_sd_escape(val: object) -> str:
     )
 
 
+def _syslog_msg_clean(val: object) -> str:
+    """Strip CR/LF characters from free-form syslog MSG text to prevent line injection."""
+    return str(val).replace("\r", " ").replace("\n", " ")
+
+
 def to_cef_line(event: SecurityEvent, strip_labels: bool = False) -> str:
     sev = CEF_SEV[event.severity]
     ext_parts = [
         f"rt={int(event.timestamp.timestamp() * 1000)}",
-        f"src={event.src_ip}",
-        f"dst={event.dst_ip or ''}",
+        f"src={_cef_escape(event.src_ip)}",
+        f"dst={_cef_escape(event.dst_ip or '')}",
         f"suser={_cef_escape(event.username)}",
         f"act={_cef_escape(event.action)}",
-        f"outcome={event.outcome}",
-        f"cs1Label=ActorCategory cs1={event.actor_category.value}",
+        f"outcome={_cef_escape(event.outcome)}",
+        f"cs1Label=ActorCategory cs1={_cef_escape(event.actor_category.value)}",
         f"cs2Label=DstComponent cs2={_cef_escape(event.dst_component)}",
     ]
     if event.hostname:
         ext_parts.append(f"shost={_cef_escape(event.hostname)}")
     if event.edr_agent_id:
-        ext_parts.append(f"cs3Label=EdrAgentId cs3={event.edr_agent_id}")
+        ext_parts.append(f"cs3Label=EdrAgentId cs3={_cef_escape(event.edr_agent_id)}")
     if event.correlation_id:
-        ext_parts.append(f"cs4Label=CorrelationId cs4={event.correlation_id}")
+        ext_parts.append(f"cs4Label=CorrelationId cs4={_cef_escape(event.correlation_id)}")
     if "command_line" in event.details:
         ext_parts.append(f"cs5Label=CommandLine cs5={_cef_escape(event.details['command_line'])}")
     if "uri_path" in event.details:
         ext_parts.append(f"request={_cef_escape(event.details['uri_path'])}")
     if not strip_labels and event.labels.get("mitre_technique"):
-        ext_parts.append(f"cs6Label=MitreTechnique cs6={event.labels['mitre_technique']}")
+        ext_parts.append(f"cs6Label=MitreTechnique cs6={_cef_escape(event.labels['mitre_technique'])}")
 
     ext = " ".join(ext_parts)
     return (
@@ -107,7 +112,9 @@ def to_syslog_line(event: SecurityEvent, strip_labels: bool = False) -> str:
         sd_fields.append(f'mitre="{_syslog_sd_escape(event.labels["mitre_technique"])}"')
 
     detail_preview = " ".join(
-        f"{k}={v}" for k, v in list(event.details.items())[:5] if v is not None
+        f"{_syslog_msg_clean(k)}={_syslog_msg_clean(v)}"
+        for k, v in list(event.details.items())[:5]
+        if v is not None
     )
     sd = f"[archsim@32473 {' '.join(sd_fields)}]"
-    return f"<{pri}>1 {ts} {host} {app} - {msgid} {sd} {event.event_type} {detail_preview}".strip()
+    return f"<{pri}>1 {ts} {host} {app} - {msgid} {sd} {_syslog_msg_clean(event.event_type)} {detail_preview}".strip()
