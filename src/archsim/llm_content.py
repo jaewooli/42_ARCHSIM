@@ -8,6 +8,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from archsim.guardrails import ANON_FORBIDDEN_PATH_TOKENS, has_leak_marker
 from archsim.llm import LLMClient, LLMConfig, LLMError, OpenAICompatibleLLMClient
 from archsim.models import ArchitectureSpec, AssetType, InfraComponent
 from archsim.simulator.episodes import EpisodeTemplate, build_fallback_episodes, sanitize_episodes
@@ -21,8 +22,6 @@ _DEPT_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{1,31}$")
 _SERVICE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,40}$")
 _STORAGE_PREFIX_RE = re.compile(r"^[A-Za-z0-9._/-]{1,80}$")
 _FORBIDDEN_SQL_RE = re.compile(r"\b(?:DROP|TRUNCATE|DELETE|ALTER|GRANT|REVOKE|CREATE|EXEC)\b", re.IGNORECASE)
-_THREAT_LEAK_MARKERS = ("_comp", "ins_", "-hijacked-", "threat_ext_", "malicious", "attacker")
-_PUBLIC_FORBIDDEN_PATH_TOKENS = ("orders", "profile", "checkout", "admin", "login", "account", "settings", "password", "token")
 
 
 class DomainContext(BaseModel):
@@ -391,16 +390,11 @@ def build_fallback_telemetry_plan(spec: ArchitectureSpec) -> TelemetryPlan:
     return TelemetryPlan(domain=domain, components=comp_plans, episodes=episodes, source="fallback")
 
 
-def _has_leak_marker(value: str) -> bool:
-    low = value.lower()
-    return any(marker in low for marker in _THREAT_LEAK_MARKERS)
-
-
 def _is_safe_domain(val: Any) -> bool:
     if not isinstance(val, str):
         return False
     s = val.strip().lower()
-    if len(s) > 120 or _has_leak_marker(s):
+    if len(s) > 120 or has_leak_marker(s):
         return False
     return bool(_DOMAIN_RE.fullmatch(s))
 
@@ -420,7 +414,7 @@ def _sanitize_str_list(
         if not isinstance(item, str):
             continue
         s = item.strip()
-        if not s or len(s) > 120 or "\n" in s or "\r" in s or _has_leak_marker(s):
+        if not s or len(s) > 120 or "\n" in s or "\r" in s or has_leak_marker(s):
             continue
         if domain_only:
             s = s.lower()
@@ -459,11 +453,11 @@ def _sanitize_http_paths(
         path = raw_p.strip()
         if method not in allowed_methods:
             continue
-        if not path.startswith("/") or len(path) > 120 or re.search(r"\s", path) or ".." in path or _has_leak_marker(path):
+        if not path.startswith("/") or len(path) > 120 or re.search(r"\s", path) or ".." in path or has_leak_marker(path):
             continue
         if public_only:
             low_path = path.lower()
-            if any(tok in low_path for tok in _PUBLIC_FORBIDDEN_PATH_TOKENS):
+            if any(tok in low_path for tok in ANON_FORBIDDEN_PATH_TOKENS):
                 continue
         entry = (method, path, raw_s)
         if entry not in out:
@@ -516,7 +510,7 @@ def _sanitize_telemetry_plan(
     industry_raw = raw_dom.get("industry")
     industry = (
         _slug_identifier(industry_raw, sep="-", fallback=fb_dom.industry)[:32]
-        if isinstance(industry_raw, str) and industry_raw.strip() and not _has_leak_marker(industry_raw)
+        if isinstance(industry_raw, str) and industry_raw.strip() and not has_leak_marker(industry_raw)
         else fb_dom.industry
     )
     corp_domain = raw_dom.get("corporate_domain", "").strip().lower() if isinstance(raw_dom.get("corporate_domain"), str) else ""
@@ -553,13 +547,13 @@ def _sanitize_telemetry_plan(
         raw_db = rc.get("db_name")
         db_name = (
             raw_db.strip()
-            if isinstance(raw_db, str) and _SQL_IDENT_RE.fullmatch(raw_db.strip()) and not _has_leak_marker(raw_db)
+            if isinstance(raw_db, str) and _SQL_IDENT_RE.fullmatch(raw_db.strip()) and not has_leak_marker(raw_db)
             else fb_c.db_name
         )
         raw_bucket = rc.get("storage_bucket")
         bucket = (
             raw_bucket.strip().lower()
-            if isinstance(raw_bucket, str) and _BUCKET_RE.fullmatch(raw_bucket.strip().lower()) and not _has_leak_marker(raw_bucket)
+            if isinstance(raw_bucket, str) and _BUCKET_RE.fullmatch(raw_bucket.strip().lower()) and not has_leak_marker(raw_bucket)
             else fb_c.storage_bucket
         )
         raw_prefixes = _sanitize_str_list(

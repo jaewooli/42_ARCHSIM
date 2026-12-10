@@ -324,6 +324,10 @@ def predict_cohorts(
     overrides = dict(scale.category_overrides)
     fixed_baseline = sum(v for k, v in overrides.items() if k in matched_baseline)
     fixed_threat = sum(v for k, v in overrides.items() if k in threat_by_category)
+    if fixed_baseline + fixed_threat > scaled_total:
+        raise ValueError(
+            f"Sum of category_overrides ({fixed_baseline + fixed_threat}) exceeds total_actors ({scaled_total})."
+        )
     dynamic_total = max(0, scaled_total - fixed_baseline - fixed_threat)
 
     baseline_weights = {

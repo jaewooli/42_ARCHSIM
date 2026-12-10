@@ -11,6 +11,7 @@ import yaml
 from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 
 from archsim.catalog import ASSET_CATALOG, AttackScenarioSpec
+from archsim.guardrails import UNIX_ONLY_MARKERS, WIN_ONLY_MARKERS, is_valid_rfc1035_domain
 from archsim.llm import LLMClient, LLMConfig, LLMError, OpenAICompatibleLLMClient
 from archsim.models import (
     ActorCategory,
@@ -32,28 +33,12 @@ THREAT_CATEGORIES: frozenset[ActorCategory] = frozenset(
 _SCENARIO_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,47}$")
 _EVENT_TYPE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,63}$")
 _MITRE_TECH_RE = re.compile(r"^T\d{4}(?:\.\d{3})?$")
-_RFC1035_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
-_WIN_ONLY_MARKERS = (".exe", "c:\\", "powershell", "pwsh", "cmd.exe")
-_UNIX_ONLY_MARKERS = ("/etc/", "/bin/", "/usr/", "/opt/", "/tmp/", "/home/", "/users/")
 
 
 def _no_crlf(val: str, field_name: str) -> str:
     if "\n" in val or "\r" in val:
         raise ValueError(f"'{field_name}' must not contain newline characters.")
     return val
-
-
-def _is_valid_rfc1035(qname: str) -> bool:
-    expanded = (
-        qname.replace("{domain}", "example.com")
-        .replace("{service}", "api")
-        .replace("{user}", "user")
-        .strip(".")
-        .lower()
-    )
-    if not expanded or len(expanded) > 253 or "." not in expanded:
-        return False
-    return all(_RFC1035_LABEL_RE.fullmatch(lbl) for lbl in expanded.split("."))
 
 
 class CustomScenarioStep(BaseModel):
@@ -123,20 +108,27 @@ class CustomScenarioStep(BaseModel):
 
     @model_validator(mode="after")
     def _check_cross_field_guardrails(self) -> CustomScenarioStep:
-        if self.os_filter in ("macos", "linux"):
+        if self.log_source.value.startswith("edr_") and self.os_filter == "any":
             for k in ("command_line", "file_path", "process_name"):
                 v = str(self.details.get(k, "")).lower()
-                if v and any(m in v for m in _WIN_ONLY_MARKERS):
+                if v and (any(m in v for m in WIN_ONLY_MARKERS) or any(m in v for m in UNIX_ONLY_MARKERS)):
+                    raise ValueError(
+                        f"OS-specific marker in '{k}' requires explicit os_filter ('windows', 'macos', or 'linux'), not 'any'."
+                    )
+        elif self.os_filter in ("macos", "linux"):
+            for k in ("command_line", "file_path", "process_name"):
+                v = str(self.details.get(k, "")).lower()
+                if v and any(m in v for m in WIN_ONLY_MARKERS):
                     raise ValueError(f"Windows marker in '{k}' is incompatible with os_filter='{self.os_filter}'.")
         elif self.os_filter == "windows":
             for k in ("command_line", "file_path"):
                 v = str(self.details.get(k, "")).lower()
-                if v and any(m in v for m in _UNIX_ONLY_MARKERS):
+                if v and any(m in v for m in UNIX_ONLY_MARKERS):
                     raise ValueError(f"Unix path marker in '{k}' is incompatible with os_filter='windows'.")
 
         if self.log_source in (LogSourceType.DNS_QUERY, LogSourceType.EDR_DNS) and "query_name" in self.details:
             qname = str(self.details["query_name"])
-            if not _is_valid_rfc1035(qname):
+            if not is_valid_rfc1035_domain(qname):
                 raise ValueError(f"Invalid RFC 1035 query_name '{qname}' in DNS step.")
 
         if self.log_source in (LogSourceType.HTTP_ACCESS, LogSourceType.WAF) and "uri_path" in self.details:

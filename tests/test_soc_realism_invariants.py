@@ -226,3 +226,95 @@ def test_fallback_episodes_cover_all_baseline_categories_and_keep_anonymous_publ
     for ev in anon_sessions:
         assert ev.details.get("http_method") == "GET"
         assert ev.details.get("uri_path") not in ("/api/v1/orders", "/api/v1/profile", "/login")
+
+
+def test_impossible_travel_dns_tunnel_correlation_endpoint_bg_and_short_window():
+    from archsim.simulator.threats import _ANOMALY_GEO_INFO
+
+    spec = parse_architecture_text(
+        "name: FinBank Ops\n"
+        "components:\n"
+        "  - id: idp\n    type: idp_sso\n"
+        "  - id: vpn\n    type: vpn\n"
+        "  - id: iam\n    type: iam\n"
+        "  - id: dns\n    type: dns\n"
+        "  - id: edr\n    type: edr\n"
+        "  - id: s3\n    type: object_storage\n",
+        fmt="topology",
+    )
+    start = datetime(2026, 12, 9, 12, 0, tzinfo=timezone.utc)
+
+    # 1. Impossible travel uses real distinct corporate usernames & accurate country distances
+    sim_it = simulate_telemetry(
+        spec,
+        ScaleConfig(
+            preset=ScalePreset.CUSTOM,
+            total_actors=20,
+            threat_ratio=0.35,
+            attack_scenarios=["impossible_travel_account_takeover"],
+            duration_minutes=60,
+            events_per_actor=2.0,
+            start_time=start,
+            seed=42,
+        ),
+        use_llm=False,
+    )
+    imp_events = [e for e in sim_it.events if e.event_type == "impossible_travel_login"]
+    assert len(imp_events) >= 3
+    victims = {e.username for e in imp_events}
+    assert "anonymous" not in victims
+    assert len(victims) >= 2
+    for ev in imp_events:
+        geo = ev.details["geo_country"]
+        assert ev.details["distance_km"] == _ANOMALY_GEO_INFO[geo][1]
+        assert ev.details["implied_speed_kmh"] == int(round(_ANOMALY_GEO_INFO[geo][1] / (120.0 / 3600.0)))
+
+    # 2. DNS tunneling chunk queries match identically between EDR_DNS and DNS_QUERY
+    sim_dns = simulate_telemetry(
+        spec,
+        ScaleConfig(
+            preset=ScalePreset.CUSTOM,
+            total_actors=10,
+            threat_ratio=0.2,
+            attack_scenarios=["dns_tunneling_exfiltration"],
+            duration_minutes=30,
+            events_per_actor=2.0,
+            start_time=start,
+            seed=7,
+        ),
+        use_llm=False,
+    )
+    dns_by_corr: dict[str, list] = defaultdict(list)
+    for ev in sim_dns.events:
+        if ev.event_type == "dns_tunneling_query":
+            dns_by_corr[ev.correlation_id].append(ev)
+    assert len(dns_by_corr) >= 1
+    for cevs in dns_by_corr.values():
+        edr_q = [e for e in cevs if e.log_source == LogSourceType.EDR_DNS]
+        srv_q = [e for e in cevs if e.log_source == LogSourceType.DNS_QUERY]
+        assert len(edr_q) == 3 and len(srv_q) == 3
+        assert [e.details["query_name"] for e in edr_q] == [e.details["query_name"] for e in srv_q]
+        assert all(s.timestamp >= e.timestamp for e, s in zip(edr_q, srv_q))
+
+    # 3. Compromised endpoints never emit storage_access as background normal noise & 2m window spreads starts
+    sim_ep = simulate_telemetry(
+        spec,
+        ScaleConfig(
+            preset=ScalePreset.CUSTOM,
+            total_actors=30,
+            threat_ratio=0.4,
+            attack_scenarios=["ransomware_encryption_chain"],
+            duration_minutes=2,
+            events_per_actor=2.0,
+            start_time=start,
+            seed=19,
+        ),
+        use_llm=False,
+    )
+    bg_ep = [
+        e for e in sim_ep.events
+        if e.actor_category == ActorCategory.COMPROMISED_ENDPOINT and not e.labels.get("is_malicious")
+    ]
+    assert all(e.log_source != LogSourceType.STORAGE_ACCESS for e in bg_ep)
+    step1_offsets = {(e.timestamp - start).total_seconds() for e in sim_ep.events if e.labels.get("kill_chain_step") == 1}
+    assert max(step1_offsets) > 5.0

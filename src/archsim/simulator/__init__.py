@@ -28,6 +28,18 @@ if TYPE_CHECKING:
     from archsim.llm_content import TelemetryPlan
     from archsim.simulator.dsl import CustomAttackScenario
 
+_ENDPOINT_BG_SOURCES: frozenset[LogSourceType] = frozenset(
+    {
+        LogSourceType.EDR_PROCESS,
+        LogSourceType.EDR_DNS,
+        LogSourceType.EDR_FILE,
+        LogSourceType.EDR_NETWORK,
+        LogSourceType.EMAIL_SECURITY,
+        LogSourceType.IDP_AUTH,
+        LogSourceType.VPN_AUTH,
+    }
+)
+
 
 def _is_hour_in_range(hour: int, start_hour: int, end_hour: int) -> bool:
     """Check whether a UTC hour falls inside [start_hour, end_hour], supporting midnight wrap-around."""
@@ -129,16 +141,19 @@ def simulate_telemetry(
         if actor.is_threat:
             # Generate 1-2 background normal events for compromised/insider actors to blend in
             if actor.endpoint is not None:
+                bg_sources = [s for s in sources if s in _ENDPOINT_BG_SOURCES]
+                if not bg_sources:
+                    bg_sources = [s for s in spec.detected_log_sources if s in _ENDPOINT_BG_SOURCES] or sources
                 bg_window = max(1, window_sec // 3)
                 for seq in range(2):
                     ts = _sample_timestamp(rng, start_dt, bg_window, actor.behavior.active_hours_utc)
                     events.append(
                         generate_baseline_event(
-                            rng, spec, actor, rng.choice(sources), ts, seq, ctx=ctx, telemetry_plan=plan
+                            rng, spec, actor, rng.choice(bg_sources), ts, seq, ctx=ctx, telemetry_plan=plan
                         )
                     )
             # Generate correlated multi-step attack chain
-            chain_window = max(1, window_sec - 360)
+            chain_window = max(1, window_sec - min(360, window_sec // 2))
             prefer_off_hours = actor.category == ActorCategory.INSIDER_THREAT
             chain_ts = _sample_timestamp(
                 rng,

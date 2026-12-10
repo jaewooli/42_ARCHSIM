@@ -9,12 +9,16 @@ from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, Field
 
+from archsim.guardrails import (
+    ANON_FORBIDDEN_PATH_TOKENS,
+    UNIX_ONLY_MARKERS,
+    WIN_ONLY_MARKERS,
+    has_leak_marker,
+)
 from archsim.llm import LLMClient, LLMConfig, LLMError, OpenAICompatibleLLMClient
 from archsim.models import ActorCategory, ArchitectureSpec, LogSourceType, MockActor
 
 _EPISODE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,47}$")
-_THREAT_LEAK_MARKERS = ("_comp", "ins_", "-hijacked-", "threat_ext_", "malicious", "attacker")
-_ANON_FORBIDDEN_PATH_TOKENS = ("orders", "profile", "checkout", "admin", "login", "account", "settings", "password", "token")
 _DISALLOWED_CMD_PATTERNS = (
     re.compile(r"rm\s+-rf", re.IGNORECASE),
     re.compile(r"mimikatz", re.IGNORECASE),
@@ -22,8 +26,6 @@ _DISALLOWED_CMD_PATTERNS = (
     re.compile(r"nc\s+-e", re.IGNORECASE),
     re.compile(r"curl.*\|.*sh", re.IGNORECASE),
 )
-_WIN_ONLY_MARKERS = (".exe", "c:\\", "powershell", "pwsh", "cmd.exe")
-_UNIX_ONLY_MARKERS = ("/bin/", "/usr/", "/opt/", "/applications/", "zsh ", "bash ")
 
 BASELINE_CATEGORIES: frozenset[ActorCategory] = frozenset(
     {
@@ -332,11 +334,6 @@ def build_fallback_episodes(
     return episodes
 
 
-def _has_leak_marker(value: str) -> bool:
-    low = value.lower()
-    return any(m in low for m in _THREAT_LEAK_MARKERS)
-
-
 def _sanitize_command_override(
     raw_cmd: Any,
     log_source: LogSourceType,
@@ -345,15 +342,15 @@ def _sanitize_command_override(
     if not isinstance(raw_cmd, str) or log_source != LogSourceType.EDR_PROCESS or os_filter == "any":
         return None
     cmd = raw_cmd.strip()
-    if not cmd or len(cmd) > 220 or "\n" in cmd or "\r" in cmd or _has_leak_marker(cmd):
+    if not cmd or len(cmd) > 220 or "\n" in cmd or "\r" in cmd or has_leak_marker(cmd):
         return None
     if any(pat.search(cmd) for pat in _DISALLOWED_CMD_PATTERNS):
         return None
 
     low = cmd.lower()
-    if os_filter in ("macos", "linux") and any(m in low for m in _WIN_ONLY_MARKERS):
+    if os_filter in ("macos", "linux") and any(m in low for m in WIN_ONLY_MARKERS):
         return None
-    if os_filter == "windows" and any(m in low for m in _UNIX_ONLY_MARKERS):
+    if os_filter == "windows" and any(m in low for m in UNIX_ONLY_MARKERS):
         return None
     return cmd
 
@@ -366,11 +363,11 @@ def _sanitize_uri_override(
     if not isinstance(raw_uri, str) or log_source not in (LogSourceType.HTTP_ACCESS, LogSourceType.WAF):
         return None
     uri = raw_uri.strip()
-    if not uri.startswith("/") or len(uri) > 120 or re.search(r"\s", uri) or ".." in uri or _has_leak_marker(uri):
+    if not uri.startswith("/") or len(uri) > 120 or re.search(r"\s", uri) or ".." in uri or has_leak_marker(uri):
         return None
     if category == ActorCategory.EXTERNAL_ANONYMOUS:
         low = uri.lower()
-        if any(tok in low for tok in _ANON_FORBIDDEN_PATH_TOKENS):
+        if any(tok in low for tok in ANON_FORBIDDEN_PATH_TOKENS):
             return None
     return uri
 
@@ -403,7 +400,7 @@ def sanitize_episodes(
             if not isinstance(raw_name, str):
                 continue
             ep_name = raw_name.strip().lower()
-            if not _EPISODE_NAME_RE.fullmatch(ep_name) or _has_leak_marker(ep_name) or ep_name in seen_names:
+            if not _EPISODE_NAME_RE.fullmatch(ep_name) or has_leak_marker(ep_name) or ep_name in seen_names:
                 continue
 
             raw_os = raw_ep.get("os_filter", "any")
@@ -425,7 +422,7 @@ def sanitize_episodes(
                     continue
                 raw_note = raw_st.get("note", "")
                 note = raw_note.strip()[:80] if isinstance(raw_note, str) and "\n" not in raw_note else ""
-                if _has_leak_marker(note):
+                if has_leak_marker(note):
                     note = ""
                 cmd_override = _sanitize_command_override(raw_st.get("command_override"), ls, os_filter)
                 uri_override = _sanitize_uri_override(raw_st.get("uri_override"), ls, cat)

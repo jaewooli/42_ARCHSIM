@@ -10,6 +10,7 @@ import re
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
 
+from archsim.guardrails import ANON_FORBIDDEN_PATH_TOKENS
 from archsim.models import (
     ActorCategory,
     ArchitectureSpec,
@@ -29,7 +30,6 @@ from archsim.simulator.episodes import (
 if TYPE_CHECKING:
     from archsim.llm_content import TelemetryPlan
 
-_ANON_FORBIDDEN_TOKENS = ("orders", "profile", "checkout", "admin", "login", "account", "settings", "password", "token")
 _WIN_EXE_PATH_RE = re.compile(r"^([A-Za-z]:\\.+?\.(?:exe|bat|cmd|ps1|msi|com))(?:\s|$)", re.IGNORECASE)
 _MAC_APP_PATH_RE = re.compile(
     r"^(/[^\r\n]+?\.app/Contents/MacOS/[^/\r\n]+?)(?:\s+--|\s+-|\s+/|\s+\S+\.\S+|\s*$)"
@@ -203,7 +203,7 @@ def generate_baseline_session(
                     actor.behavior.privilege_level != "anonymous"
                     or (
                         ev.details.get("http_method") == "GET"
-                        and not any(tok in ep_step.uri_override.lower() for tok in _ANON_FORBIDDEN_TOKENS)
+                        and not any(tok in ep_step.uri_override.lower() for tok in ANON_FORBIDDEN_PATH_TOKENS)
                     )
                 ):
                     ev.details["uri_path"] = ep_step.uri_override

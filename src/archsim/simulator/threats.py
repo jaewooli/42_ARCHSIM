@@ -9,6 +9,7 @@ from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from archsim.models import (
+    ActorCategory,
     ArchitectureSpec,
     AssetType,
     LogSourceType,
@@ -37,13 +38,17 @@ _BLIND_HTTP_PROBES: tuple[tuple[str, str, int], ...] = (
     ("GET", "/jenkins/login", 404),
 )
 
-_ANOMALY_GEO_IPS: dict[str, str] = {
-    "RU": "91.214.124.77",
-    "DE": "185.220.101.45",
-    "BR": "177.54.144.82",
-    "US": "104.244.72.115",
-    "SG": "103.21.244.33",
+_ANOMALY_GEO_INFO: dict[str, tuple[str, int]] = {
+    "RU": ("91.214.124.77", 6600),
+    "DE": ("185.220.101.45", 8560),
+    "BR": ("177.54.144.82", 18300),
+    "US": ("104.244.72.115", 11050),
+    "SG": ("103.21.244.33", 4670),
 }
+
+_CORPORATE_VICTIMS: tuple[str, ...] = (
+    "j.kim", "s.park", "m.lee", "h.choi", "d.jung", "y.kang", "a.chen", "l.smith",
+)
 
 
 def _rfc1035_chunk_query(rng: random.Random, idx: int, base_domain: str) -> str:
@@ -55,24 +60,22 @@ def _rfc1035_chunk_query(rng: random.Random, idx: int, base_domain: str) -> str:
     return fqdn[:253].strip(".")
 
 
-def _emit_blind_probe(
+def _build_probe_by_kind(
+    kind: str,
     topo: TopologyContext,
     actor: MockActor,
     ts: datetime,
     corr_id: str,
     step_fn: Any,
-    scenario: str,
     rng: random.Random,
     corp_domain: str,
     plan: TelemetryPlan,
-) -> list[SecurityEvent]:
-    """Emit realistic 404/403/AccessDenied probe targeting an actually present component."""
+) -> SecurityEvent | None:
     from archsim.llm_content import ComponentTelemetrySpec
 
-    probe_events: list[SecurityEvent] = []
-    if topo.has_any_log_source(LogSourceType.HTTP_ACCESS):
+    if kind == "http" and topo.has_any_log_source(LogSourceType.HTTP_ACCESS):
         method, path, status = rng.choice(_BLIND_HTTP_PROBES)
-        ev = _make_event(
+        return _make_event(
             topo, actor, LogSourceType.HTTP_ACCESS, ts,
             corr_id, step_fn(), "Reconnaissance", "T1595",
             "blind_endpoint_probe", method.lower(), "failure", Severity.LOW,
@@ -93,9 +96,9 @@ def _emit_blind_probe(
                 AssetType.WAF,
             ),
         )
-    elif topo.has_any_asset_type((AssetType.WAF, AssetType.CDN)):
+    if kind == "waf" and topo.has_any_asset_type((AssetType.WAF, AssetType.CDN)):
         method, path, _ = rng.choice(_BLIND_HTTP_PROBES)
-        ev = _make_event(
+        return _make_event(
             topo, actor, LogSourceType.WAF, ts,
             corr_id, step_fn(), "Reconnaissance", "T1595",
             "blind_waf_probe", "block", "blocked", Severity.LOW,
@@ -108,7 +111,7 @@ def _emit_blind_probe(
             },
             preferred_asset_types=(AssetType.WAF, AssetType.CDN),
         )
-    elif topo.has_any_log_source(LogSourceType.STORAGE_ACCESS):
+    if kind == "storage" and topo.has_any_log_source(LogSourceType.STORAGE_ACCESS):
         s3_comp, _, _, _ = topo.resolve_threat_target(
             LogSourceType.STORAGE_ACCESS,
             "aws_s3",
@@ -117,7 +120,7 @@ def _emit_blind_probe(
             preferred_asset_types=(AssetType.OBJECT_STORAGE,),
         )
         s3_plan = (plan.components.get(s3_comp.id) if s3_comp else None) or ComponentTelemetrySpec()
-        ev = _make_event(
+        return _make_event(
             topo, actor, LogSourceType.STORAGE_ACCESS, ts,
             corr_id, step_fn(), "Discovery", "T1526",
             "blind_storage_access_denied", "GetObject", "failure", Severity.LOW,
@@ -129,7 +132,7 @@ def _emit_blind_probe(
             },
             preferred_asset_types=(AssetType.OBJECT_STORAGE,),
         )
-    elif topo.has_any_log_source(LogSourceType.DB_AUDIT):
+    if kind == "db" and topo.has_any_log_source(LogSourceType.DB_AUDIT):
         db_comp, _, _, _ = topo.resolve_threat_target(
             LogSourceType.DB_AUDIT,
             "postgresql",
@@ -138,7 +141,7 @@ def _emit_blind_probe(
             preferred_asset_types=(AssetType.DATABASE, AssetType.DATA_WAREHOUSE, AssetType.CACHE),
         )
         if db_comp is not None and db_comp.type == AssetType.CACHE:
-            ev = _make_event(
+            return _make_event(
                 topo, actor, LogSourceType.DB_AUDIT, ts,
                 corr_id, step_fn(), "Credential Access", "T1110",
                 "blind_cache_auth_failed", "auth", "failure", Severity.LOW,
@@ -146,24 +149,23 @@ def _emit_blind_probe(
                 {"cache_engine": "redis", "command": "AUTH", "error_code": "WRONGPASS"},
                 preferred_asset_types=(AssetType.CACHE,),
             )
-        else:
-            db_plan = (plan.components.get(db_comp.id) if db_comp else None) or ComponentTelemetrySpec()
-            ev = _make_event(
-                topo, actor, LogSourceType.DB_AUDIT, ts,
-                corr_id, step_fn(), "Discovery", "T1087",
-                "blind_db_table_probe", "select", "failure", Severity.LOW,
-                "10.40.1.50", "postgresql", "primary_db",
-                {
-                    "database": db_plan.db_name,
-                    "table": "sys_admin_secrets",
-                    "sql_statement": "SELECT * FROM sys_admin_secrets LIMIT 1;",
-                    "rows_returned": 0,
-                    "error_code": "42P01",
-                },
-                preferred_asset_types=(AssetType.DATABASE, AssetType.DATA_WAREHOUSE),
-            )
-    elif topo.has_any_log_source(LogSourceType.K8S_AUDIT):
-        ev = _make_event(
+        db_plan = (plan.components.get(db_comp.id) if db_comp else None) or ComponentTelemetrySpec()
+        return _make_event(
+            topo, actor, LogSourceType.DB_AUDIT, ts,
+            corr_id, step_fn(), "Discovery", "T1087",
+            "blind_db_table_probe", "select", "failure", Severity.LOW,
+            "10.40.1.50", "postgresql", "primary_db",
+            {
+                "database": db_plan.db_name,
+                "table": "sys_admin_secrets",
+                "sql_statement": "SELECT * FROM sys_admin_secrets LIMIT 1;",
+                "rows_returned": 0,
+                "error_code": "42P01",
+            },
+            preferred_asset_types=(AssetType.DATABASE, AssetType.DATA_WAREHOUSE),
+        )
+    if kind == "k8s" and topo.has_any_log_source(LogSourceType.K8S_AUDIT):
+        return _make_event(
             topo, actor, LogSourceType.K8S_AUDIT, ts,
             corr_id, step_fn(), "Discovery", "T1526",
             "blind_k8s_forbidden", "list:secrets", "failure", Severity.LOW,
@@ -171,8 +173,8 @@ def _emit_blind_probe(
             {"verb": "list", "resource": "secrets", "namespace": "kube-system", "response_code": 403, "error_code": "Forbidden"},
             preferred_asset_types=(AssetType.KUBERNETES,),
         )
-    elif topo.has_any_log_source(LogSourceType.IAM_AUDIT):
-        ev = _make_event(
+    if kind == "iam" and topo.has_any_log_source(LogSourceType.IAM_AUDIT):
+        return _make_event(
             topo, actor, LogSourceType.IAM_AUDIT, ts,
             corr_id, step_fn(), "Discovery", "T1087.004",
             "blind_iam_access_denied", "iam:ListUsers", "failure", Severity.LOW,
@@ -180,9 +182,9 @@ def _emit_blind_probe(
             {"error_code": "AccessDenied", "region": "ap-northeast-2"},
             preferred_asset_types=(AssetType.IAM, AssetType.ACTIVE_DIRECTORY),
         )
-    elif topo.has_any_log_source(LogSourceType.DNS_QUERY) or topo.has_any_log_source(LogSourceType.EDR_DNS):
+    if kind == "dns" and (topo.has_any_log_source(LogSourceType.DNS_QUERY) or topo.has_any_log_source(LogSourceType.EDR_DNS)):
         dns_src = LogSourceType.DNS_QUERY if topo.has_any_log_source(LogSourceType.DNS_QUERY) else LogSourceType.EDR_DNS
-        ev = _make_event(
+        return _make_event(
             topo, actor, dns_src, ts,
             corr_id, step_fn(), "Reconnaissance", "T1590",
             "blind_dns_nxdomain", "resolve", "failure", Severity.LOW,
@@ -190,10 +192,10 @@ def _emit_blind_probe(
             {"query_name": f"legacy-jenkins.{corp_domain}", "query_type": "A", "rcode": "NXDOMAIN"},
             preferred_asset_types=(AssetType.DNS, AssetType.EDR, AssetType.WORKSTATION),
         )
-    elif topo.spec.components:
+    if kind == "generic" and topo.spec.components:
         comp = topo.spec.components[0]
         src = comp.log_sources[0] if comp.log_sources else LogSourceType.HTTP_ACCESS
-        ev = _make_event(
+        return _make_event(
             topo, actor, src, ts,
             corr_id, step_fn(), "Reconnaissance", "T1595",
             "blind_generic_access_denied", "probe", "failure", Severity.LOW,
@@ -201,13 +203,33 @@ def _emit_blind_probe(
             {"error_code": "AccessDenied", "status_code": 403},
             preferred_asset_types=(comp.type,),
         )
-    else:
-        return probe_events
+    return None
 
-    ev.labels["is_blind_probe"] = True
-    ev.labels["attempted_scenario"] = scenario
-    probe_events.append(ev)
-    return probe_events
+
+def _emit_blind_probe(
+    topo: TopologyContext,
+    actor: MockActor,
+    ts: datetime,
+    corr_id: str,
+    step_fn: Any,
+    scenario: str,
+    rng: random.Random,
+    corp_domain: str,
+    plan: TelemetryPlan,
+) -> list[SecurityEvent]:
+    """Emit realistic 404/403/AccessDenied probe targeting an actually present component."""
+    order = (
+        ("http", "waf", "storage", "db", "k8s", "iam", "dns", "generic")
+        if actor.category == ActorCategory.EXTERNAL_ATTACKER
+        else ("dns", "k8s", "storage", "db", "iam", "http", "waf", "generic")
+    )
+    for kind in order:
+        ev = _build_probe_by_kind(kind, topo, actor, ts, corr_id, step_fn, rng, corp_domain, plan)
+        if ev is not None:
+            ev.labels["is_blind_probe"] = True
+            ev.labels["attempted_scenario"] = scenario
+            return [ev]
+    return []
 
 
 def _make_event(
@@ -229,6 +251,7 @@ def _make_event(
     details: dict[str, Any],
     dst_ip_override: str | None = None,
     src_ip_override: str | None = None,
+    username_override: str | None = None,
     preferred_asset_types: tuple[AssetType, ...] = (),
 ) -> SecurityEvent:
     comp, vendor, dst_comp, resolved_ip = topo.resolve_threat_target(
@@ -253,7 +276,7 @@ def _make_event(
         severity=severity,
         actor_id=actor.actor_id,
         actor_category=actor.category,
-        username=actor.username,
+        username=username_override or actor.username,
         src_ip=src_ip_override or actor.source_ip,
         dst_ip=dst_ip,
         dst_component=dst_comp,
@@ -1202,14 +1225,14 @@ def generate_threat_chain(
             dns_targets.append(LogSourceType.DNS_QUERY)
 
         for idx in range(1, 4):
-            for dns_src in dns_targets:
-                qname = _rfc1035_chunk_query(rng, idx, tunnel_domain)
-                tech = "T1071.004" if idx == 1 else "T1048.003"
-                tactic = "Command and Control" if idx == 1 else "Exfiltration"
+            qname = _rfc1035_chunk_query(rng, idx, tunnel_domain)
+            tech = "T1071.004" if idx == 1 else "T1048.003"
+            tactic = "Command and Control" if idx == 1 else "Exfiltration"
+            for offset_sec, dns_src in enumerate(dns_targets):
                 pref = (AssetType.DNS,) if dns_src == LogSourceType.DNS_QUERY else (AssetType.EDR, AssetType.WORKSTATION)
                 events.append(
                     _make_event(
-                        topo, actor, dns_src, start_ts + timedelta(seconds=20 + idx * 12),
+                        topo, actor, dns_src, start_ts + timedelta(seconds=20 + idx * 12 + offset_sec),
                         corr_id, _next_step(), tactic, tech,
                         "dns_tunneling_query", "resolve", "alert", Severity.HIGH,
                         "10.20.0.53", "route53", "corp_dns",
@@ -1227,8 +1250,10 @@ def generate_threat_chain(
     elif scenario == "impossible_travel_account_takeover":
         origin_country = "KR"
         origin_ip = f"211.{rng.randint(32, 120)}.{rng.randint(10, 240)}.{rng.randint(2, 250)}"
-        anomaly_country = rng.choice(("RU", "DE", "BR", "US", "SG"))
-        anomaly_ip = _ANOMALY_GEO_IPS[anomaly_country]
+        anomaly_country = rng.choice(tuple(_ANOMALY_GEO_INFO))
+        anomaly_ip, distance_km = _ANOMALY_GEO_INFO[anomaly_country]
+        time_delta_sec = 120
+        implied_speed_kmh = int(round(distance_km / (time_delta_sec / 3600.0)))
         has_idp = topo.has_any_asset_type((AssetType.IDP_SSO, AssetType.ACTIVE_DIRECTORY))
         has_vpn = topo.has_any_asset_type((AssetType.VPN,))
 
@@ -1236,12 +1261,13 @@ def generate_threat_chain(
             auth_src = LogSourceType.IDP_AUTH if has_idp else LogSourceType.VPN_AUTH
             auth_pref = (AssetType.IDP_SSO, AssetType.ACTIVE_DIRECTORY) if has_idp else (AssetType.VPN,)
             sso_app = domain.sso_apps[0] if domain.sso_apps else "Corporate Portal"
-            compromised_user = (
-                actor.email
-                if (actor.email and not actor.username.startswith("anon"))
-                else f"j.kim@{domain.corporate_domain}"
-            )
-            short_target = compromised_user.split("@", 1)[0]
+            if actor.email and not actor.username.startswith("anon"):
+                compromised_user = actor.email
+                short_target = actor.username
+            else:
+                victim_idx = int(hashlib.sha256(actor.actor_id.encode()).hexdigest(), 16) % len(_CORPORATE_VICTIMS)
+                short_target = _CORPORATE_VICTIMS[victim_idx]
+                compromised_user = f"{short_target}@{domain.corporate_domain}"
             origin_ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36"
             remote_ua = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/125.0.0.0 Safari/537.36"
 
@@ -1254,12 +1280,13 @@ def generate_threat_chain(
                     "10.60.0.20", "okta", "idp_sso",
                     {"app_name": sso_app, "target_username": compromised_user, "geo_country": origin_country, "user_agent": origin_ua},
                     src_ip_override=origin_ip,
+                    username_override=short_target,
                     preferred_asset_types=auth_pref,
                 )
             )
             events.append(
                 _make_event(
-                    topo, actor, auth_src, start_ts + timedelta(seconds=120),
+                    topo, actor, auth_src, start_ts + timedelta(seconds=time_delta_sec),
                     corr_id, _next_step(), "Defense Evasion", "T1078.004",
                     "impossible_travel_login", "user_login" if has_idp else "vpn_connect", "alert", Severity.HIGH,
                     "10.60.0.20", "okta", "idp_sso",
@@ -1268,13 +1295,14 @@ def generate_threat_chain(
                         "target_username": compromised_user,
                         "geo_country": anomaly_country,
                         "previous_geo_country": origin_country,
-                        "time_delta_sec": 120,
-                        "distance_km": 7800,
-                        "implied_speed_kmh": 234000,
+                        "time_delta_sec": time_delta_sec,
+                        "distance_km": distance_km,
+                        "implied_speed_kmh": implied_speed_kmh,
                         "impossible_travel_alert": True,
                         "user_agent": remote_ua,
                     },
                     src_ip_override=anomaly_ip,
+                    username_override=short_target,
                     preferred_asset_types=auth_pref,
                 )
             )
@@ -1292,6 +1320,7 @@ def generate_threat_chain(
                             "previous_geo_country": origin_country,
                         },
                         src_ip_override=anomaly_ip,
+                        username_override=short_target,
                         preferred_asset_types=(AssetType.VPN,),
                     )
                 )
@@ -1304,6 +1333,7 @@ def generate_threat_chain(
                         "10.60.0.10", "aws_iam", "cloud_iam",
                         {"target_user": short_target, "geo_country": anomaly_country, "region": "ap-northeast-2"},
                         src_ip_override=anomaly_ip,
+                        username_override=short_target,
                         preferred_asset_types=(AssetType.IAM, AssetType.ACTIVE_DIRECTORY),
                     )
                 )

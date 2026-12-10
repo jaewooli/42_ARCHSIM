@@ -78,6 +78,8 @@ def parse_architecture_text(
     allow_fallback: bool = True,
     base_dir: Path | None = None,
 ) -> ArchitectureSpec:
+    if not text or not text.strip():
+        raise ValueError("Architecture input text must not be empty.")
     resolved = detect_format(text, filename=filename) if fmt == "auto" else fmt
     if resolved == "topology":
         spec = parse_topology_text(text)

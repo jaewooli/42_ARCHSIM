@@ -189,3 +189,46 @@ def test_syslog_rfc5424_header_and_sd_param_escaping():
     assert header_tokens[2] == "web_host_01"
     assert header_tokens[3] == "custom_vendor"
     assert r'user="alice \"test\"\]\\name"' in sd_rest
+
+
+def test_cli_unknown_scenario_whitespace_input_and_override_sum_exceeded():
+    from typer.testing import CliRunner
+    from archsim.cli import app as cli_app
+
+    runner = CliRunner()
+    res = runner.invoke(
+        cli_app,
+        ["generate", "examples/enterprise_saas.yaml", "--no-llm", "--scenario", "nonexistent_sc"],
+    )
+    assert res.exit_code == 1
+    assert res.exception is None or isinstance(res.exception, SystemExit)
+    assert "Input Error" in res.output
+
+    with pytest.raises(ValueError, match="must not be empty"):
+        parse_architecture_text("   \n\t  ", fmt="auto")
+
+    spec = parse_architecture_text("WAF and EKS cluster", fmt="natural_language")
+    with pytest.raises(ValueError, match="exceeds total_actors"):
+        predict_actors(
+            spec,
+            ScaleConfig(
+                preset=ScalePreset.CUSTOM,
+                total_actors=10,
+                threat_ratio=0.2,
+                category_overrides={ActorCategory.EXTERNAL_ATTACKER: 15},
+            ),
+        )
+
+    client = TestClient(app)
+    r_parse = client.post("/api/v1/parse", json={"content": "   ", "use_llm": False})
+    assert r_parse.status_code == 422
+
+    r_pred = client.post(
+        "/api/v1/predict",
+        json={
+            "content": "WAF and EKS cluster",
+            "scale": {"preset": "custom", "total_actors": 10, "category_overrides": {"external_attacker": 15}},
+            "use_llm": False,
+        },
+    )
+    assert r_pred.status_code == 422

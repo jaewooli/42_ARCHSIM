@@ -430,15 +430,26 @@ def materialize_actors(
 
             elif cat == ActorCategory.COMPROMISED_ENDPOINT:
                 dept = rng.choice(corp_departments)
-                ep_os_choices: tuple[tuple[Literal["windows", "macos", "linux"], str], ...] = (
-                    (("windows", "Windows 11 23H2"),)
-                    if i == 1
-                    else (
-                        ("windows", "Windows 11 23H2"),
-                        ("macos", "macOS 14.6"),
-                        ("linux", "Ubuntu 24.04 LTS"),
+                os_labels = {
+                    "windows": ("windows", "Windows 11 23H2"),
+                    "macos": ("macos", "macOS 14.6"),
+                    "linux": ("linux", "Ubuntu 24.04 LTS"),
+                }
+                custom_os: set[str] = set()
+                if scenario_id and custom_scenarios and scenario_id in custom_scenarios:
+                    custom_os = {
+                        st.os_filter
+                        for st in custom_scenarios[scenario_id].steps
+                        if st.log_source.value.startswith("edr_") and st.os_filter != "any"
+                    }
+                if len(custom_os) == 1:
+                    ep_os_choices: tuple[tuple[Literal["windows", "macos", "linux"], str], ...] = (
+                        os_labels[next(iter(custom_os))],
                     )
-                )
+                elif i == 1:
+                    ep_os_choices = (os_labels["windows"],)
+                else:
+                    ep_os_choices = (os_labels["windows"], os_labels["macos"], os_labels["linux"])
                 ep = _make_endpoint(
                     rng,
                     dept[:3].upper(),

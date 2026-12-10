@@ -139,6 +139,8 @@ steps:
         "id: bad_cat\nname: Bad\nactor_category: internal_employee\nsteps:\n  - log_source: db_audit\n    mitre_tactic: Collection\n    mitre_technique: T1530\n    event_type: bad_ev\n    action: select\n",
         # Windows .exe inside os_filter=linux step
         "id: bad_os\nname: Bad\nactor_category: compromised_endpoint\nsteps:\n  - log_source: edr_process\n    mitre_tactic: Execution\n    mitre_technique: T1059.004\n    event_type: bad_proc\n    action: process_start\n    os_filter: linux\n    details:\n      command_line: 'C:\\Windows\\evil.exe --run'\n",
+        # Windows .exe inside os_filter=any (default) must also be rejected
+        "id: bad_os_any\nname: Bad\nactor_category: compromised_endpoint\nsteps:\n  - log_source: edr_process\n    mitre_tactic: Execution\n    mitre_technique: T1059.001\n    event_type: bad_proc\n    action: process_start\n    details:\n      command_line: 'powershell.exe -c whoami'\n",
         # Invalid RFC 1035 DNS query
         "id: bad_dns\nname: Bad\nactor_category: compromised_endpoint\nsteps:\n  - log_source: dns_query\n    mitre_tactic: Command and Control\n    mitre_technique: T1071.004\n    event_type: bad_dns\n    action: resolve\n    details:\n      query_name: 'not a valid dns!'\n",
         # Empty steps
@@ -302,3 +304,40 @@ def test_cli_and_fastapi_custom_scenario_endpoints(tmp_path: Path):
     )
     assert r_sim.status_code == 200
     assert r_sim.json()["summary"]["malicious_events"] >= 1
+
+
+def test_single_os_custom_edr_scenario_provisions_matching_endpoints():
+    spec = parse_architecture_path(EXAMPLES / "enterprise_saas.yaml")
+    win_yaml = """
+id: win_only_custom
+name: Windows Only Custom
+actor_category: compromised_endpoint
+steps:
+  - log_source: edr_process
+    mitre_tactic: Execution
+    mitre_technique: T1059.001
+    event_type: win_ps
+    action: process_start
+    os_filter: windows
+    details:
+      process_name: powershell.exe
+      command_line: "powershell.exe -c whoami"
+"""
+    custom_map = load_custom_scenarios_yaml(win_yaml)
+    sim = simulate_telemetry(
+        spec,
+        ScaleConfig(
+            preset=ScalePreset.CUSTOM,
+            total_actors=25,
+            threat_ratio=0.2,
+            attack_scenarios=["win_only_custom"],
+            start_time=_FIXED_TIME,
+            seed=42,
+        ),
+        use_llm=False,
+        custom_scenarios=custom_map,
+    )
+    mal = [e for e in sim.events if e.labels.get("is_custom_scenario") and e.event_type == "win_ps"]
+    assert len(mal) == 5
+    assert all(e.details["os_type"] == "windows" for e in mal)
+    assert not any(e.labels.get("is_blind_probe") for e in sim.events if e.labels.get("is_malicious"))

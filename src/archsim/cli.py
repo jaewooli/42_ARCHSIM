@@ -195,6 +195,9 @@ def cmd_predict(
     except LLMError as exc:
         console.print(f"[bold red]LLM Error:[/bold red] {exc}")
         raise typer.Exit(code=1) from exc
+    except ValueError as exc:
+        console.print(f"[bold red]Input Error:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
 
     table = Table(title=f"Predicted Security Actors — {spec.name} (Total: {pred.total_actors})")
     table.add_column("Category", style="cyan")
@@ -272,6 +275,9 @@ def cmd_generate(
         )
     except LLMError as exc:
         console.print(f"[bold red]LLM Error:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+    except ValueError as exc:
+        console.print(f"[bold red]Input Error:[/bold red] {exc}")
         raise typer.Exit(code=1) from exc
 
     out_dir.mkdir(parents=True, exist_ok=True)
