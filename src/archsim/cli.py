@@ -738,7 +738,10 @@ def cmd_serve(
     port: int = typer.Option(8000, "--port", "-p", help="Bind port."),
 ) -> None:
     """Launch the archsim FastAPI REST server."""
-    console.print(f"[bold green]Starting archsim API server[/bold green] at http://{host}:{port} (Docs: /docs)")
+    console.print(
+        f"[bold green]Starting archsim server[/bold green] | "
+        f"Dashboard: http://{host}:{port}/ | API Docs: http://{host}:{port}/docs"
+    )
     uvicorn.run("archsim.api.app:app", host=host, port=port, reload=False)
 
 

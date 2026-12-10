@@ -1,0 +1,377 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>ArchSim SOC Studio — Interactive Security Telemetry Dashboard</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-logo" aria-hidden="true">AS</div>
+        <div>
+          <h1>ArchSim SOC Studio</h1>
+          <p class="subtitle">Infrastructure-Driven Actor Predictor &amp; Multi-Format Telemetry Simulator</p>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <div id="health-pill" class="health-pill status-checking" title="Backend API &amp; LLM status">
+          <span class="dot"></span>
+          <span id="health-text">Connecting...</span>
+        </div>
+        <button id="btn-predict" class="btn btn-secondary" type="button">Predict Actors</button>
+        <button id="btn-simulate" class="btn btn-primary" type="button">Run Simulation</button>
+        <button id="btn-benchmark" class="btn btn-accent" type="button">Run Benchmark</button>
+        <button id="btn-download" class="btn btn-secondary" type="button">Export Stream</button>
+      </div>
+    </header>
+
+    <div id="error-banner" class="error-banner hidden" role="alert">
+      <span id="error-message"></span>
+      <button id="btn-dismiss-error" type="button" class="btn-icon" aria-label="Dismiss error">&times;</button>
+    </div>
+
+    <div class="workspace">
+      <!-- Left Control Rail -->
+      <aside class="control-rail">
+        <section class="card">
+          <div class="card-header">
+            <h2>Architecture Input</h2>
+            <select id="example-select" aria-label="Load example architecture"></select>
+          </div>
+          <label class="field-label" for="input-format">Input Format</label>
+          <select id="input-format" class="input">
+            <option value="auto" selected>Auto-detect</option>
+            <option value="topology">Topology (YAML / JSON)</option>
+            <option value="terraform">Terraform HCL / Plan</option>
+            <option value="kubernetes">Kubernetes YAML</option>
+            <option value="docker_compose">Docker Compose</option>
+            <option value="natural_language">Natural Language (KR/EN)</option>
+          </select>
+
+          <label class="field-label" for="arch-input">Topology / IaC / Prompt</label>
+          <textarea id="arch-input" class="code-textarea" rows="10" spellcheck="false" placeholder="Paste YAML, Terraform HCL, Kubernetes manifest, Docker Compose, or natural language..."></textarea>
+        </section>
+
+        <section class="card">
+          <div class="card-header">
+            <h2>Scale &amp; Telemetry Controls</h2>
+          </div>
+
+          <div class="grid-2">
+            <div>
+              <label class="field-label" for="scale-preset">Scale Preset</label>
+              <select id="scale-preset" class="input"></select>
+            </div>
+            <div>
+              <label class="field-label" for="total-actors">Total Actors</label>
+              <input id="total-actors" class="input" type="number" min="1" max="5000" value="35" placeholder="Preset">
+            </div>
+          </div>
+
+          <div class="range-row">
+            <label class="field-label" for="threat-ratio">
+              Threat Ratio <span id="threat-ratio-val" class="mono">15%</span>
+            </label>
+            <input id="threat-ratio" type="range" min="0" max="50" step="1" value="15">
+          </div>
+
+          <div class="grid-3">
+            <div>
+              <label class="field-label" for="duration-min">Window (m)</label>
+              <input id="duration-min" class="input" type="number" min="1" max="10080" value="60">
+            </div>
+            <div>
+              <label class="field-label" for="events-per-actor">Ev / Actor</label>
+              <input id="events-per-actor" class="input" type="number" min="1" max="100" step="0.5" value="4">
+            </div>
+            <div>
+              <label class="field-label" for="seed-input">Seed</label>
+              <input id="seed-input" class="input" type="number" value="42">
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div>
+              <label class="field-label" for="export-format">Export Format</label>
+              <select id="export-format" class="input">
+                <option value="json" selected>JSON (Canonical)</option>
+                <option value="ocsf">OCSF v1.1</option>
+                <option value="cloudtrail">AWS CloudTrail</option>
+                <option value="okta">Okta System Log</option>
+                <option value="crowdstrike">CrowdStrike FDR</option>
+                <option value="native">Vendor Native Auto</option>
+                <option value="ndjson">NDJSON</option>
+                <option value="syslog">RFC 5424 Syslog</option>
+                <option value="cef">ArcSight CEF</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-label" for="max-events">UI Event Cap</label>
+              <input id="max-events" class="input" type="number" min="50" max="5000" step="50" value="500">
+            </div>
+          </div>
+
+          <div class="toggle-row">
+            <label class="checkbox-label">
+              <input id="strip-labels" type="checkbox">
+              <span>Strip Ground-Truth Labels</span>
+            </label>
+            <label class="checkbox-label">
+              <input id="use-llm" type="checkbox">
+              <span>Use LLM if Configured</span>
+            </label>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-header">
+            <h2>Attack Scenarios</h2>
+            <button id="btn-clear-scenarios" class="btn-link" type="button">Auto</button>
+          </div>
+          <p class="hint">Leave all unselected for topology-auto selection, or toggle specific MITRE ATT&amp;CK chains.</p>
+          <div id="scenario-chips" class="chip-grid"></div>
+        </section>
+      </aside>
+
+      <!-- Main Analytics Panel -->
+      <main class="main-panel">
+        <!-- KPI Strip -->
+        <section class="kpi-strip">
+          <div class="kpi-card">
+            <span class="kpi-label">Predicted Actors</span>
+            <strong id="kpi-actors" class="kpi-value">—</strong>
+            <span id="kpi-actors-sub" class="kpi-sub">Threat: —</span>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">Simulated Events</span>
+            <strong id="kpi-events" class="kpi-value">—</strong>
+            <span id="kpi-events-sub" class="kpi-sub">Malicious: — | Benign: —</span>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">Log Sources &amp; Zones</span>
+            <strong id="kpi-sources" class="kpi-value">—</strong>
+            <span id="kpi-sources-sub" class="kpi-sub">Components: —</span>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">MITRE Techniques</span>
+            <strong id="kpi-mitre" class="kpi-value">—</strong>
+            <span id="kpi-mitre-sub" class="kpi-sub">Coverage: —</span>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">Detection Benchmark</span>
+            <strong id="kpi-f1" class="kpi-value">—</strong>
+            <span id="kpi-f1-sub" class="kpi-sub">Run Sigma Benchmark</span>
+          </div>
+        </section>
+
+        <!-- Tab Navigation -->
+        <nav class="tab-bar" role="tablist">
+          <button class="tab-btn active" data-tab="overview" type="button" role="tab" aria-selected="true">Overview &amp; Topology</button>
+          <button class="tab-btn" data-tab="timeline" type="button" role="tab" aria-selected="false">Event Timeline &amp; Logs</button>
+          <button class="tab-btn" data-tab="mitre" type="button" role="tab" aria-selected="false">MITRE ATT&amp;CK Heatmap</button>
+          <button class="tab-btn" data-tab="benchmark" type="button" role="tab" aria-selected="false">Sigma Benchmark</button>
+        </nav>
+
+        <!-- Tab 1: Overview & Topology -->
+        <section id="tab-overview" class="tab-pane active">
+          <div class="topology-grid">
+            <div class="card topology-card">
+              <div class="card-header">
+                <h2>Architecture Topology &amp; Threat Surface</h2>
+                <div class="btn-group">
+                  <button id="btn-zoom-in" class="btn btn-mini" type="button">+</button>
+                  <button id="btn-zoom-out" class="btn btn-mini" type="button">&minus;</button>
+                  <button id="btn-zoom-reset" class="btn btn-mini" type="button">Reset</button>
+                </div>
+              </div>
+              <div id="topology-container" class="svg-stage">
+                <svg id="topology-svg" viewBox="0 0 960 440" preserveAspectRatio="xMidYMid meet"></svg>
+              </div>
+            </div>
+
+            <div class="card inspector-card">
+              <div class="card-header">
+                <h2>Component Inspector</h2>
+              </div>
+              <div id="node-inspector" class="inspector-body">
+                <p class="muted">Click any node in the topology graph to inspect IP, FQDN, vendor, log sources, and attack hits.</p>
+              </div>
+            </div>
+          </div>
+
+          <div class="grid-2 analytics-row">
+            <div class="card">
+              <div class="card-header">
+                <h2>Actor Cohort Distribution</h2>
+              </div>
+              <div id="actor-cohorts" class="bar-list"></div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <h2>Telemetry by Log Source</h2>
+              </div>
+              <div id="logsource-bars" class="bar-list"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Tab 2: Event Timeline & Log Explorer -->
+        <section id="tab-timeline" class="tab-pane">
+          <div class="card">
+            <div class="card-header">
+              <h2>Event Timeline (Benign vs Malicious)</h2>
+              <div class="legend-inline">
+                <span class="legend-dot dot-benign"></span> Benign
+                <span class="legend-dot dot-malicious"></span> Malicious
+                <button id="btn-clear-bucket" class="btn-link hidden" type="button">Clear Time Bucket</button>
+              </div>
+            </div>
+            <div class="timeline-stage">
+              <svg id="timeline-svg" viewBox="0 0 960 210" preserveAspectRatio="xMidYMid meet"></svg>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="filter-bar">
+              <select id="filter-nature" class="input input-sm" aria-label="Filter benign or malicious">
+                <option value="all">All Events</option>
+                <option value="malicious">Malicious Only</option>
+                <option value="benign">Benign Only</option>
+              </select>
+              <select id="filter-source" class="input input-sm" aria-label="Filter by log source">
+                <option value="all">All Log Sources</option>
+              </select>
+              <select id="filter-severity" class="input input-sm" aria-label="Filter by severity">
+                <option value="all">All Severities</option>
+                <option value="critical">Critical</option>
+                <option value="high">High</option>
+                <option value="medium">Medium</option>
+                <option value="low">Low</option>
+                <option value="info">Info</option>
+              </select>
+              <input id="filter-search" class="input input-sm flex-grow" type="search" placeholder="Search IP, user, action, command line, MITRE...">
+              <span id="event-count-badge" class="badge">0 rows</span>
+            </div>
+
+            <div class="split-explorer">
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>Time (UTC)</th>
+                      <th>Source</th>
+                      <th>Severity</th>
+                      <th>Actor / User</th>
+                      <th>Action</th>
+                      <th>Target</th>
+                      <th>GT</th>
+                    </tr>
+                  </thead>
+                  <tbody id="events-tbody"></tbody>
+                </table>
+              </div>
+
+              <div class="event-detail-pane">
+                <div class="card-header">
+                  <h3>Event Payload</h3>
+                  <button id="btn-copy-event" class="btn btn-mini" type="button">Copy</button>
+                </div>
+                <pre id="event-detail-pre" class="code-pre">Select an event row to inspect the exported record.</pre>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Tab 3: MITRE ATT&CK Heatmap -->
+        <section id="tab-mitre" class="tab-pane">
+          <div class="card">
+            <div class="card-header">
+              <h2>MITRE ATT&amp;CK Tactic &amp; Technique Heatmap</h2>
+              <div class="legend-inline">
+                <span class="heat-swatch heat-low"></span> 1–2 events
+                <span class="heat-swatch heat-med"></span> 3–6 events
+                <span class="heat-swatch heat-high"></span> 7+ events
+              </div>
+            </div>
+            <div id="mitre-heatmap" class="mitre-grid"></div>
+          </div>
+        </section>
+
+        <!-- Tab 4: Sigma Benchmark -->
+        <section id="tab-benchmark" class="tab-pane">
+          <div id="benchmark-panel" class="benchmark-layout">
+            <div class="card">
+              <div class="card-header">
+                <h2>Sigma Detection Rules YAML</h2>
+                <button id="btn-run-bench-tab" class="btn btn-accent" type="button">Evaluate Rules</button>
+              </div>
+              <textarea id="sigma-yaml-input" class="code-textarea" rows="16" spellcheck="false"></textarea>
+            </div>
+
+            <div class="benchmark-results">
+              <div id="benchmark-kpis" class="bench-kpi-grid">
+                <div class="kpi-card"><span class="kpi-label">Precision</span><strong class="kpi-value" id="bm-precision">—</strong></div>
+                <div class="kpi-card"><span class="kpi-label">Recall</span><strong class="kpi-value" id="bm-recall">—</strong></div>
+                <div class="kpi-card"><span class="kpi-label">F1 Score</span><strong class="kpi-value" id="bm-f1">—</strong></div>
+                <div class="kpi-card"><span class="kpi-label">MTTD (sec)</span><strong class="kpi-value" id="bm-mttd">—</strong></div>
+                <div class="kpi-card"><span class="kpi-label">Campaigns</span><strong class="kpi-value" id="bm-campaigns">—</strong></div>
+                <div class="kpi-card"><span class="kpi-label">Kill-Chain Cov</span><strong class="kpi-value" id="bm-kc">—</strong></div>
+              </div>
+
+              <div class="card">
+                <div class="card-header">
+                  <h3>Per-Rule Performance</h3>
+                </div>
+                <div class="table-wrap compact-table">
+                  <table class="data-table">
+                    <thead>
+                      <tr>
+                        <th>Rule ID</th>
+                        <th>Level</th>
+                        <th>TP</th>
+                        <th>FP</th>
+                        <th>Precision</th>
+                        <th>Recall</th>
+                        <th>F1</th>
+                      </tr>
+                    </thead>
+                    <tbody id="benchmark-rules-tbody"></tbody>
+                  </table>
+                </div>
+              </div>
+
+              <div class="card">
+                <div class="card-header">
+                  <h3>Kill-Chain Campaigns</h3>
+                </div>
+                <div class="table-wrap compact-table">
+                  <table class="data-table">
+                    <thead>
+                      <tr>
+                        <th>Scenario</th>
+                        <th>Actor</th>
+                        <th>Steps</th>
+                        <th>TTD (s)</th>
+                        <th>Status</th>
+                      </tr>
+                    </thead>
+                    <tbody id="benchmark-campaigns-tbody"></tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

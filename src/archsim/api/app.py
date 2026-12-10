@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Iterator
+from pathlib import Path
 from typing import Any, Optional
 
 import yaml
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from archsim import __version__
@@ -42,6 +44,58 @@ app = FastAPI(
     ),
 )
 
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+EXAMPLES_DIR = Path(__file__).resolve().parents[3] / "examples"
+app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+_DASHBOARD_EXAMPLES: tuple[tuple[str, str, str, InputFormat, str], ...] = (
+    (
+        "enterprise_saas",
+        "Enterprise SaaS (YAML)",
+        "enterprise_saas.yaml",
+        "topology",
+        "name: EnterpriseSaaS\ncomponents:\n  - id: edge-waf\n    type: waf\n  - id: eks\n    type: kubernetes\n  - id: s3\n    type: s3_storage\n  - id: okta\n    type: identity_provider\n",
+    ),
+    (
+        "aws_infra",
+        "AWS Terraform IaC (.tf)",
+        "aws_infra.tf",
+        "terraform",
+        'resource "aws_lb" "public" { name = "web-alb" }\nresource "aws_s3_bucket" "data" { bucket = "prod-data" }\n',
+    ),
+    (
+        "k8s_workloads",
+        "Kubernetes Manifests (YAML)",
+        "k8s_workloads.yaml",
+        "kubernetes",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: api\n",
+    ),
+    (
+        "korean_nl",
+        "Korean Natural Language (.txt)",
+        "korean_nl.txt",
+        "natural_language",
+        "AWS EKS 클러스터, WAF, RDS PostgreSQL, Okta SSO, 사내 CrowdStrike EDR 기반 핀테크 서비스",
+    ),
+)
+_FALLBACK_SIGMA_YAML = """title: EDR Credential Dumping & Keychain Extraction
+id: archsim-edr-cred-dump
+level: critical
+logsource:
+  category: process_creation
+tags:
+  - attack.credential_access
+  - attack.t1003.001
+detection:
+  sel:
+    CommandLine|contains:
+      - sekurlsa
+      - lsass
+      - /etc/shadow
+      - dump-keychain
+  condition: sel
+"""
+
 
 class ParseRequest(BaseModel):
     content: str = Field(..., description="YAML topology, Terraform HCL, Kubernetes YAML, or natural language text.")
@@ -74,6 +128,7 @@ class SimulateRequest(BaseModel):
     export_format: ExportFormat = "json"
     strip_labels: bool = False
     max_events_returned: int = Field(default=1000, ge=1, le=20000)
+    include_architecture: bool = False
     use_llm: bool = True
     strict_llm: bool = False
 
@@ -152,6 +207,11 @@ def _resolve_spec(req: PredictRequest | SimulateRequest | BenchmarkRequest) -> A
     raise HTTPException(status_code=400, detail="Provide either 'content' or 'architecture'.")
 
 
+@app.get("/", include_in_schema=False)
+def dashboard_index() -> FileResponse:
+    return FileResponse(STATIC_DIR / "index.html")
+
+
 @app.get("/health")
 def health() -> dict[str, Any]:
     try:
@@ -195,6 +255,19 @@ def get_catalog() -> dict[str, Any]:
             for k, sc in ATTACK_SCENARIOS.items()
         },
     }
+
+
+@app.get("/api/v1/examples")
+def get_examples() -> dict[str, Any]:
+    examples_payload: list[dict[str, str]] = []
+    for ex_id, label, filename, fmt, fallback in _DASHBOARD_EXAMPLES:
+        file_path = EXAMPLES_DIR / filename
+        content = file_path.read_text(encoding="utf-8") if file_path.is_file() else fallback
+        examples_payload.append({"id": ex_id, "label": label, "format": fmt, "content": content})
+
+    sigma_path = EXAMPLES_DIR / "sigma_rules.yaml"
+    sigma_yaml = sigma_path.read_text(encoding="utf-8") if sigma_path.is_file() else _FALLBACK_SIGMA_YAML
+    return {"examples": examples_payload, "sigma_rules_yaml": sigma_yaml}
 
 
 @app.post("/api/v1/parse", response_model=ArchitectureSpec)
@@ -309,6 +382,9 @@ def api_simulate(req: SimulateRequest) -> dict[str, Any]:
         "events_returned": len(events_slice),
         "events_truncated": len(sim.events) > len(events_slice),
     }
+
+    if req.include_architecture:
+        response["architecture"] = spec.model_dump(mode="json")
 
     if req.export_format in ("json", "ocsf", "cloudtrail", "okta", "crowdstrike", "native"):
         response["events"] = [
