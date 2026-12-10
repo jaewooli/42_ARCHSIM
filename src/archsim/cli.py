@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import os
 from typing import Optional
 
 import typer
@@ -22,6 +23,15 @@ from archsim.simulator.dsl import (
     CustomAttackScenario,
     generate_custom_scenario_from_prompt,
     load_custom_scenarios_path,
+)
+from archsim.sinks import (
+    OpenSearchSink,
+    SinkError,
+    SinkKind,
+    SplunkHECSink,
+    SyslogSink,
+    TelemetrySink,
+    replay_events,
 )
 
 app = typer.Typer(
@@ -238,7 +248,12 @@ def cmd_generate(
     override: list[str] = typer.Option([], "--override", help="Override category count, e.g. internal_employee=50."),
     duration: int = typer.Option(60, "--duration", "-d", help="Simulation time window in minutes."),
     events_per_actor: float = typer.Option(6.0, "--events-per-actor", help="Average baseline events per actor."),
-    export_fmt: ExportFormat = typer.Option("ndjson", "--format", "-f", help="json|ndjson|ocsf|syslog|cef"),
+    export_fmt: ExportFormat = typer.Option(
+        "ndjson",
+        "--format",
+        "-f",
+        help="json|ndjson|ocsf|syslog|cef|cloudtrail|okta|crowdstrike|native",
+    ),
     strip_labels: bool = typer.Option(False, "--strip-labels", help="Omit ground-truth malicious/MITRE labels from exported logs."),
     chunk_size: int = typer.Option(10000, "--chunk-size", min=100, help="Max events buffered in RAM before external merge spill."),
     unsorted: bool = typer.Option(False, "--unsorted", help="Stream events directly in O(1) RAM without chronological sorting."),
@@ -305,6 +320,155 @@ def cmd_generate(
             + ", ".join(f"{k}({v})" for k, v in summary.mitre_technique_counts.items())
         )
     console.print(f"Telemetry file: [yellow]{events_file}[/yellow] ({export_fmt})")
+
+
+def _parse_host_port(target: str, default_port: int = 514) -> tuple[str, int]:
+    cleaned = target.strip()
+    if not cleaned:
+        raise SinkError("Syslog target must not be empty.")
+    if ":" in cleaned:
+        host, raw_port = cleaned.rsplit(":", 1)
+        try:
+            port = int(raw_port)
+        except ValueError as exc:
+            raise SinkError(f"Invalid Syslog port in target '{target}'.") from exc
+        return host, port
+    return cleaned, default_port
+
+
+def _build_sink(
+    sink_kind: SinkKind,
+    target: str,
+    *,
+    export_fmt: ExportFormat,
+    strip_labels: bool,
+    token: Optional[str],
+    username: Optional[str],
+    password: Optional[str],
+    index: str,
+    verify_tls: bool,
+) -> TelemetrySink:
+    if sink_kind in ("syslog-udp", "syslog-tcp"):
+        host, port = _parse_host_port(target)
+        proto = "udp" if sink_kind == "syslog-udp" else "tcp"
+        line_fmt = "cef" if export_fmt == "cef" else "syslog"
+        return SyslogSink(host=host, port=port, protocol=proto, line_format=line_fmt, strip_labels=strip_labels)
+    if sink_kind == "splunk-hec":
+        hec_token = token or os.environ.get("SPLUNK_HEC_TOKEN") or ""
+        return SplunkHECSink(
+            url=target,
+            token=hec_token,
+            index=index,
+            export_format=export_fmt,
+            strip_labels=strip_labels,
+            verify_tls=verify_tls,
+        )
+    if sink_kind == "opensearch":
+        api_key = token or os.environ.get("OPENSEARCH_API_KEY")
+        os_pwd = password or os.environ.get("OPENSEARCH_PASSWORD")
+        return OpenSearchSink(
+            url=target,
+            index=index,
+            api_key=api_key,
+            username=username,
+            password=os_pwd,
+            export_format=export_fmt,
+            strip_labels=strip_labels,
+            verify_tls=verify_tls,
+        )
+    raise SinkError(f"Unsupported sink type: {sink_kind}")
+
+
+@app.command("replay")
+def cmd_replay(
+    source: Optional[str] = typer.Argument(None, help="Architecture file/dir path or inline text."),
+    sink: SinkKind = typer.Option(..., "--sink", help="syslog-udp|syslog-tcp|splunk-hec|opensearch"),
+    target: str = typer.Option(..., "--target", help="Destination host:port (syslog) or HTTP(S) URL (Splunk/OpenSearch)."),
+    text: Optional[str] = typer.Option(None, "--text", "-t", help="Inline architecture description."),
+    input_fmt: InputFormat = typer.Option("auto", "--input-format", help="Input format."),
+    scale: ScalePreset = typer.Option(ScalePreset.TINY, "--scale", "-s", help="tiny|startup|small|medium|enterprise"),
+    total_actors: Optional[int] = typer.Option(None, "--total-actors", "-n", help="Exact total mock actor count."),
+    threat_ratio: float = typer.Option(0.08, "--threat-ratio", help="Fraction of threat/compromised actors."),
+    scenario: list[str] = typer.Option([], "--scenario", help="Specific MITRE attack scenario IDs."),
+    custom_scenario: list[Path] = typer.Option([], "--custom-scenario", help="Path to custom YAML attack scenario DSL file."),
+    scenario_prompt: Optional[str] = typer.Option(None, "--scenario-prompt", help="Natural-language prompt for custom attack scenario."),
+    duration: int = typer.Option(60, "--duration", "-d", help="Simulation window in minutes."),
+    events_per_actor: float = typer.Option(4.0, "--events-per-actor", help="Average baseline events per actor."),
+    export_fmt: ExportFormat = typer.Option("ocsf", "--format", "-f", help="Event payload format (ocsf|syslog|cef|native|cloudtrail|okta|crowdstrike|ndjson)."),
+    strip_labels: bool = typer.Option(False, "--strip-labels", help="Omit ground-truth labels before sending to SIEM."),
+    token: Optional[str] = typer.Option(None, "--token", help="Splunk HEC token or OpenSearch API key."),
+    username: Optional[str] = typer.Option(None, "--username", help="OpenSearch Basic auth username."),
+    password: Optional[str] = typer.Option(None, "--password", help="OpenSearch Basic auth password."),
+    index: str = typer.Option("archsim-telemetry", "--index", help="Target index name for Splunk/OpenSearch."),
+    speed: float = typer.Option(0.0, "--speed", help="Replay speed multiplier (0=burst, 1.0=real-time, 10.0=10x)."),
+    batch_size: int = typer.Option(100, "--batch-size", min=1, help="Batch size per sink transmission."),
+    max_sleep: float = typer.Option(5.0, "--max-sleep", min=0.0, help="Cap inter-event sleep in seconds during timed replay."),
+    insecure: bool = typer.Option(False, "--insecure", help="Disable TLS certificate verification for lab SIEM endpoints."),
+    use_llm: bool = typer.Option(True, "--llm/--no-llm", help="Use configured LLM."),
+    strict_llm: bool = typer.Option(False, "--strict-llm", help="Fail if LLM fails or is unconfigured."),
+    seed: int = typer.Option(42, "--seed", help="Random seed."),
+) -> None:
+    """Stream simulated telemetry directly into a SIEM or Syslog endpoint."""
+    spec = _load_spec(source, text, input_fmt, use_llm=use_llm, allow_fallback=not strict_llm)
+    custom_map = _load_custom_scenarios(
+        custom_scenario,
+        scenario_prompt,
+        spec,
+        use_llm=use_llm,
+        allow_fallback=not strict_llm,
+    )
+    cfg = ScaleConfig(
+        preset=scale,
+        total_actors=total_actors,
+        threat_ratio=threat_ratio,
+        attack_scenarios=scenario,
+        duration_minutes=duration,
+        events_per_actor=events_per_actor,
+        seed=seed,
+    )
+    try:
+        sink_client = _build_sink(
+            sink,
+            target,
+            export_fmt=export_fmt,
+            strip_labels=strip_labels,
+            token=token,
+            username=username,
+            password=password,
+            index=index,
+            verify_tls=not insecure,
+        )
+        stream = stream_telemetry(
+            spec,
+            cfg,
+            use_llm=use_llm,
+            allow_fallback=not strict_llm,
+            custom_scenarios=custom_map or None,
+        )
+        report = replay_events(
+            stream,
+            sink_client,
+            speed=speed,
+            batch_size=batch_size,
+            max_sleep_seconds=max_sleep,
+        )
+    except LLMError as exc:
+        console.print(f"[bold red]LLM Error:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+    except SinkError as exc:
+        console.print(f"[bold red]Sink Error:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+    except ValueError as exc:
+        console.print(f"[bold red]Input Error:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    console.print(
+        f"[bold green]Replay complete![/bold green] sink={report.sink_type} target={report.target} "
+        f"sent={report.events_sent} failed={report.failed_events} batches={report.batches_sent} "
+        f"bytes={report.bytes_sent} elapsed={report.elapsed_seconds}s"
+    )
+    if report.failed_events > 0:
+        console.print(f"[yellow]Partial failures:[/yellow] {'; '.join(report.errors[:3])}")
 
 
 @app.command("catalog")

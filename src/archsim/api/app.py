@@ -11,8 +11,7 @@ from pydantic import BaseModel, Field
 
 from archsim import __version__
 from archsim.catalog import ACTOR_DISPLAY_NAMES, ASSET_CATALOG, ATTACK_SCENARIOS, SCALE_PRESET_TOTALS
-from archsim.exporters import ExportFormat, export_events, iter_export_lines
-from archsim.exporters.ocsf import to_ocsf_record
+from archsim.exporters import ExportFormat, event_to_record, export_events, iter_export_lines
 from archsim.llm import LLMConfig, LLMError
 from archsim.models import ArchitectureSpec, ScaleConfig
 from archsim.parsers import InputFormat, parse_architecture_text
@@ -289,16 +288,11 @@ def api_simulate(req: SimulateRequest) -> dict[str, Any]:
         "events_truncated": len(sim.events) > len(events_slice),
     }
 
-    if req.export_format == "json":
-        events_json = []
-        for e in events_slice:
-            d = e.model_dump(mode="json")
-            if req.strip_labels:
-                d.pop("labels", None)
-            events_json.append(d)
-        response["events"] = events_json
-    elif req.export_format == "ocsf":
-        response["events"] = [to_ocsf_record(e, strip_labels=req.strip_labels) for e in events_slice]
+    if req.export_format in ("json", "ocsf", "cloudtrail", "okta", "crowdstrike", "native"):
+        response["events"] = [
+            event_to_record(e, fmt=req.export_format, strip_labels=req.strip_labels)
+            for e in events_slice
+        ]
     else:
         response["raw_output"] = export_events(events_slice, fmt=req.export_format, strip_labels=req.strip_labels)
 
@@ -334,6 +328,10 @@ def api_simulate_stream(req: StreamSimulateRequest) -> StreamingResponse:
         "json": "application/json",
         "ndjson": "application/x-ndjson",
         "ocsf": "application/x-ndjson",
+        "cloudtrail": "application/x-ndjson",
+        "okta": "application/x-ndjson",
+        "crowdstrike": "application/x-ndjson",
+        "native": "application/x-ndjson",
         "syslog": "text/plain; charset=utf-8",
         "cef": "text/plain; charset=utf-8",
     }
