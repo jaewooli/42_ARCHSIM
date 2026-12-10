@@ -12,6 +12,13 @@ from pydantic import BaseModel, Field
 
 from archsim import __version__
 from archsim.catalog import ACTOR_DISPLAY_NAMES, ASSET_CATALOG, ATTACK_SCENARIOS, SCALE_PRESET_TOTALS
+from archsim.evaluator import (
+    BenchmarkReport,
+    DetectionAlert,
+    evaluate_detections,
+    evaluate_sigma_rules,
+    load_sigma_rules_yaml,
+)
 from archsim.exporters import ExportFormat, event_to_record, export_events, iter_export_lines
 from archsim.llm import LLMConfig, LLMError
 from archsim.models import ArchitectureSpec, ScaleConfig, SecurityEvent
@@ -87,6 +94,19 @@ class ScenarioCompileRequest(BaseModel):
     strict_llm: bool = False
 
 
+class BenchmarkRequest(BaseModel):
+    content: Optional[str] = None
+    format: InputFormat = "auto"
+    architecture: Optional[ArchitectureSpec] = None
+    scale: ScaleConfig = Field(default_factory=ScaleConfig)
+    custom_scenarios_yaml: Optional[str] = None
+    custom_scenario_prompt: Optional[str] = None
+    sigma_rules_yaml: Optional[str] = None
+    alerts: Optional[list[DetectionAlert]] = None
+    use_llm: bool = True
+    strict_llm: bool = False
+
+
 def _resolve_custom_scenarios(
     spec: ArchitectureSpec,
     yaml_text: Optional[str],
@@ -114,7 +134,7 @@ def _resolve_custom_scenarios(
     return merged
 
 
-def _resolve_spec(req: PredictRequest | SimulateRequest) -> ArchitectureSpec:
+def _resolve_spec(req: PredictRequest | SimulateRequest | BenchmarkRequest) -> ArchitectureSpec:
     if req.architecture is not None:
         return enrich_architecture(req.architecture.model_copy(deep=True))
     if req.content:
@@ -359,3 +379,41 @@ def api_simulate_stream(req: StreamSimulateRequest) -> StreamingResponse:
         ),
         media_type=media_types[req.export_format],
     )
+
+
+@app.post("/api/v1/benchmark", response_model=BenchmarkReport)
+def api_benchmark(req: BenchmarkRequest) -> BenchmarkReport:
+    has_rules = req.sigma_rules_yaml is not None
+    has_alerts = req.alerts is not None
+    if not has_rules and not has_alerts:
+        raise HTTPException(status_code=400, detail="Provide either 'sigma_rules_yaml' or 'alerts'.")
+    if has_rules and has_alerts:
+        raise HTTPException(status_code=400, detail="Provide either 'sigma_rules_yaml' or 'alerts', not both.")
+
+    spec = _resolve_spec(req)
+    custom_map = _resolve_custom_scenarios(
+        spec,
+        req.custom_scenarios_yaml,
+        req.custom_scenario_prompt,
+        use_llm=req.use_llm,
+        strict_llm=req.strict_llm,
+    )
+    try:
+        if has_rules:
+            assert req.sigma_rules_yaml is not None
+            compiled_rules = load_sigma_rules_yaml(req.sigma_rules_yaml)
+        stream = stream_telemetry(
+            spec,
+            req.scale,
+            use_llm=req.use_llm,
+            allow_fallback=not req.strict_llm,
+            custom_scenarios=custom_map or None,
+        )
+        if has_rules:
+            return evaluate_sigma_rules(stream, compiled_rules)
+        assert req.alerts is not None
+        return evaluate_detections(stream, req.alerts)
+    except LLMError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except (ValueError, yaml.YAMLError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc

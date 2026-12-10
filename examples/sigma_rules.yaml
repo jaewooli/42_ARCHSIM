@@ -1,0 +1,159 @@
+title: EDR Credential Dumping & Keychain Extraction
+id: archsim-edr-cred-dump
+status: stable
+description: Detects credential dumping via LSASS, /etc/shadow access, or macOS keychain dumps in process command lines.
+level: critical
+logsource:
+  category: process_creation
+tags:
+  - attack.credential_access
+  - attack.t1003.001
+  - attack.t1003.008
+  - attack.t1555.001
+detection:
+  sel_cred:
+    CommandLine|contains:
+      - sekurlsa
+      - lsass
+      - /etc/shadow
+      - procdump
+      - comsvcs.dll
+      - dump-keychain
+  condition: sel_cred
+---
+title: Web Application Exploit, SQLi, Path Traversal & Cloud SSRF Probe
+id: archsim-waf-sqli-rce
+status: stable
+description: Detects SQL injection, path traversal, Spring/Log4j, IMDS SSRF, or sensitive endpoint probing in HTTP/WAF logs.
+level: high
+logsource:
+  category: webserver
+tags:
+  - attack.initial_access
+  - attack.t1190
+  - attack.t1552.005
+detection:
+  sel_uri:
+    uri_path|contains:
+      - UNION SELECT
+      - "' OR 1=1"
+      - "../"
+      - "${jndi:"
+      - "169.254.169.254"
+      - "metadata.google.internal"
+      - "/actuator/heapdump"
+      - "/.env"
+      - "/wp-admin"
+  condition: sel_uri
+---
+title: AWS CloudTrail Privilege Escalation & Secret Theft
+id: archsim-cloud-iam-privesc
+status: stable
+description: Detects high-risk AWS IAM policy attachment, role assumption, or Secrets Manager extraction.
+level: high
+logsource:
+  product: aws
+tags:
+  - attack.privilege_escalation
+  - attack.credential_access
+  - attack.t1098
+  - attack.t1552.004
+detection:
+  sel_iam_admin:
+    eventName:
+      - AttachUserPolicy
+      - PutRolePolicy
+      - CreateAccessKey
+    policy_arn|contains: AdministratorAccess
+  sel_iam_key:
+    eventName:
+      - CreateAccessKey
+      - CreateVirtualMFADevice
+  sel_secrets:
+    eventName: GetSecretValue
+    secret_ids_accessed|exists: true
+  condition: sel_iam_admin or sel_iam_key or sel_secrets
+---
+title: Kubernetes Privileged Container Breakout & Secret Harvesting
+id: archsim-k8s-container-escape
+status: stable
+description: Detects privileged pod creation, hostPath mounts, pod exec, or broad secret listing in Kubernetes audit logs.
+level: critical
+logsource:
+  product: kubernetes
+tags:
+  - attack.privilege_escalation
+  - attack.credential_access
+  - attack.t1611
+  - attack.t1609
+  - attack.t1552.007
+detection:
+  sel_priv_pod:
+    action: create:pods
+    privileged: true
+  sel_exec:
+    action: create:pods/exec
+  sel_secrets:
+    action:
+      - list:secrets
+      - get:secrets
+    namespace: "*"
+  condition: sel_priv_pod or sel_exec or sel_secrets
+---
+title: DNS Tunneling & High-Entropy Subdomain Exfiltration
+id: archsim-dns-tunneling
+status: stable
+description: Detects encoded multi-label TXT queries and abnormally high-entropy subdomains indicative of DNS tunneling.
+level: high
+logsource:
+  category: dns_query
+tags:
+  - attack.exfiltration
+  - attack.command_and_control
+  - attack.t1048.003
+  - attack.t1071.004
+detection:
+  sel_txt_long:
+    query_type: TXT
+    query_name|re: '^[a-z0-9]{16,}\.[a-z0-9]{8,}\.'
+  sel_entropy:
+    subdomain_entropy|gt: 3.9
+  condition: sel_txt_long or sel_entropy
+---
+title: Ransomware Encryption & Backup/Snapshot Deletion
+id: archsim-ransomware-activity
+status: stable
+description: Detects volume shadow/TimeMachine snapshot deletion or ransomware encryption flags in process command lines.
+level: critical
+logsource:
+  category: process_creation
+tags:
+  - attack.impact
+  - attack.t1486
+  - attack.t1490
+detection:
+  sel_ransom:
+    CommandLine|contains:
+      - vssadmin
+      - wbadmin
+      - bcdedit
+      - deletelocalsnapshots
+      - " --encrypt"
+      - openssl enc
+  condition: sel_ransom
+---
+title: IdP Impossible Travel & Suspicious Cross-Country Authentication
+id: archsim-idp-impossible-travel
+status: stable
+description: Detects Okta/IdP sign-in anomalies flagged with impossible travel velocity or geographic jump alerts.
+level: high
+logsource:
+  product: okta
+tags:
+  - attack.initial_access
+  - attack.defense_evasion
+  - attack.t1078
+detection:
+  sel_travel:
+    impossible_travel_alert: true
+  condition: sel_travel
