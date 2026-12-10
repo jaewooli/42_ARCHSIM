@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from archsim.simulator.dsl import CustomAttackScenario
 
 from archsim.catalog import (
     ACTOR_DISPLAY_NAMES,
@@ -219,25 +224,49 @@ def _apportion_counts(weights: dict[ActorCategory, float], total: int) -> dict[A
     return counts
 
 
-def select_attack_scenarios(spec: ArchitectureSpec, scale: ScaleConfig) -> list[AttackScenarioSpec]:
+def _merged_scenario_catalog(
+    custom_scenarios: Mapping[str, CustomAttackScenario] | None = None,
+) -> dict[str, AttackScenarioSpec]:
+    if not custom_scenarios:
+        return ATTACK_SCENARIOS
+    merged = dict(ATTACK_SCENARIOS)
+    for sc_id, custom in custom_scenarios.items():
+        merged[sc_id] = custom.to_attack_scenario_spec()
+    return merged
+
+
+def select_attack_scenarios(
+    spec: ArchitectureSpec,
+    scale: ScaleConfig,
+    custom_scenarios: Mapping[str, CustomAttackScenario] | None = None,
+) -> list[AttackScenarioSpec]:
+    catalog = _merged_scenario_catalog(custom_scenarios)
     present_types = {c.type for c in spec.components}
     if scale.attack_scenarios:
-        unknown = [sc_id for sc_id in scale.attack_scenarios if sc_id not in ATTACK_SCENARIOS]
+        unknown = [sc_id for sc_id in scale.attack_scenarios if sc_id not in catalog]
         if unknown:
             raise ValueError(
                 f"Unknown attack scenario(s): {', '.join(unknown)}. "
-                f"Available: {', '.join(sorted(ATTACK_SCENARIOS))}"
+                f"Available: {', '.join(sorted(catalog))}"
             )
-        return [ATTACK_SCENARIOS[sc_id] for sc_id in scale.attack_scenarios]
+        return [catalog[sc_id] for sc_id in scale.attack_scenarios]
 
     matched: list[AttackScenarioSpec] = []
+    if custom_scenarios:
+        for sc_id in custom_scenarios:
+            matched.append(catalog[sc_id])
     for scenario in ATTACK_SCENARIOS.values():
         if any(a in present_types for a in scenario.required_any_assets):
             matched.append(scenario)
     return matched
 
 
-def predict_cohorts(spec: ArchitectureSpec, scale: ScaleConfig) -> list[ActorCohortPrediction]:
+def predict_cohorts(
+    spec: ArchitectureSpec,
+    scale: ScaleConfig,
+    custom_scenarios: Mapping[str, CustomAttackScenario] | None = None,
+) -> list[ActorCohortPrediction]:
+    catalog = _merged_scenario_catalog(custom_scenarios)
     present_log_sources = set(spec.detected_log_sources)
     by_type: dict[AssetType, list[str]] = {}
     for comp in spec.components:
@@ -264,7 +293,7 @@ def predict_cohorts(spec: ArchitectureSpec, scale: ScaleConfig) -> list[ActorCoh
         matched_baseline[fallback_rule.category] = (fallback_rule, [c.id for c in spec.components] or ["default"])
 
     # 2. Match threat cohorts (preserving multiple scenarios per category)
-    active_scenarios = select_attack_scenarios(spec, scale) if scale.threat_ratio > 0 else []
+    active_scenarios = select_attack_scenarios(spec, scale, custom_scenarios=custom_scenarios) if scale.threat_ratio > 0 else []
     threat_by_category: dict[ActorCategory, list[AttackScenarioSpec]] = {}
     for sc in active_scenarios:
         bucket = threat_by_category.setdefault(sc.actor_category, [])
@@ -276,14 +305,14 @@ def predict_cohorts(spec: ArchitectureSpec, scale: ScaleConfig) -> list[ActorCoh
         if override_count > 0 and ACTOR_DISPLAY_NAMES[cat][1].value == "threat":
             if cat not in threat_by_category:
                 explicit_matches = [
-                    ATTACK_SCENARIOS[sc_id]
+                    catalog[sc_id]
                     for sc_id in scale.attack_scenarios
-                    if sc_id in ATTACK_SCENARIOS and ATTACK_SCENARIOS[sc_id].actor_category == cat
+                    if sc_id in catalog and catalog[sc_id].actor_category == cat
                 ]
                 if explicit_matches:
                     threat_by_category[cat] = explicit_matches
                 else:
-                    for sc in ATTACK_SCENARIOS.values():
+                    for sc in catalog.values():
                         if sc.actor_category == cat:
                             threat_by_category[cat] = [sc]
                             break

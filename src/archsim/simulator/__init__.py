@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import random
 from collections import Counter
+from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING
 
@@ -25,6 +26,7 @@ from archsim.simulator.threats import generate_threat_chain
 
 if TYPE_CHECKING:
     from archsim.llm_content import TelemetryPlan
+    from archsim.simulator.dsl import CustomAttackScenario
 
 
 def _is_hour_in_range(hour: int, start_hour: int, end_hour: int) -> bool:
@@ -90,6 +92,7 @@ def simulate_telemetry(
     llm_client: LLMClient | None = None,
     use_llm: bool = True,
     allow_fallback: bool = True,
+    custom_scenarios: Mapping[str, CustomAttackScenario] | None = None,
 ) -> SimulationResult:
     from archsim.llm_content import generate_telemetry_plan
     from archsim.predictor import predict_actors
@@ -101,7 +104,12 @@ def simulate_telemetry(
         use_llm=use_llm,
         allow_fallback=allow_fallback,
     )
-    pred = prediction or predict_actors(spec, cfg, domain_context=plan.domain)
+    pred = prediction or predict_actors(
+        spec,
+        cfg,
+        domain_context=plan.domain,
+        custom_scenarios=custom_scenarios,
+    )
     rng = random.Random(cfg.seed + 1000)
     ctx = TopologyContext(spec, corporate_domain=plan.domain.corporate_domain)
 
@@ -146,6 +154,7 @@ def simulate_telemetry(
                 chain_ts,
                 ctx=ctx,
                 telemetry_plan=plan,
+                custom_scenarios=custom_scenarios,
             )
             if chain_events and chain_events[-1].timestamp > end_dt:
                 anchor = start_dt if chain_ts >= end_dt else chain_ts

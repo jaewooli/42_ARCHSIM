@@ -1,0 +1,52 @@
+# Example ArchSim Custom Attack Scenario DSL (WBS 3.4-2)
+scenarios:
+  - id: kms_key_disable_and_s3_exfil
+    name: Compromised Service Disables KMS CMK & Exfiltrates Object Storage
+    description: Hijacked service account modifies IAM policy, disables encryption key, and downloads bucket archives.
+    actor_category: compromised_service
+    required_any_assets:
+      - iam
+      - object_storage
+      - secrets_manager
+    steps:
+      - log_source: iam_audit
+        mitre_tactic: Persistence
+        mitre_technique: T1098
+        event_type: iam_inline_policy_attach
+        action: iam:PutRolePolicy
+        outcome: alert
+        severity: high
+        delay_seconds: 0
+        preferred_asset_types: [iam, secrets_manager]
+        details:
+          role_name: "{service}-worker-role"
+          policy_name: "EmergencyS3ExportPolicy"
+          region: "ap-northeast-2"
+
+      - log_source: cloud_audit
+        mitre_tactic: Impact
+        mitre_technique: T1485
+        event_type: kms_cmk_disabled
+        action: kms:DisableKey
+        outcome: alert
+        severity: critical
+        delay_seconds: 40
+        preferred_asset_types: [secrets_manager, iam, kubernetes]
+        details:
+          api_operation: "kms:DisableKey"
+          key_alias: "alias/{service}-encryption-key"
+          region: "ap-northeast-2"
+
+      - log_source: storage_access
+        mitre_tactic: Collection
+        mitre_technique: T1530
+        event_type: custom_s3_archive_dump
+        action: GetObject
+        outcome: alert
+        severity: critical
+        delay_seconds: 75
+        preferred_asset_types: [object_storage]
+        details:
+          bucket: "{bucket}"
+          object_key: "exports/full_backup_{service}.tar.gz"
+          bytes_transferred: 820000000

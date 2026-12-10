@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import random
+from collections.abc import Mapping
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
@@ -20,6 +21,7 @@ from archsim.simulator.context import TopologyContext
 
 if TYPE_CHECKING:
     from archsim.llm_content import TelemetryPlan
+    from archsim.simulator.dsl import CustomAttackScenario
 
 _PHISH_SUBJECTS_BY_INDUSTRY: dict[str, str] = {
     "healthcare": "URGENT: Clinical Portal Credential Verification Required",
@@ -269,6 +271,17 @@ def _make_event(
     )
 
 
+def _expand_custom_value(val: Any, replacements: dict[str, str]) -> Any:
+    if isinstance(val, str):
+        out = val
+        for placeholder, actual in replacements.items():
+            out = out.replace(placeholder, actual)
+        return out
+    if isinstance(val, list):
+        return [_expand_custom_value(item, replacements) for item in val]
+    return val
+
+
 def generate_threat_chain(
     rng: random.Random,
     spec: ArchitectureSpec,
@@ -276,6 +289,7 @@ def generate_threat_chain(
     start_ts: datetime,
     ctx: TopologyContext | None = None,
     telemetry_plan: TelemetryPlan | None = None,
+    custom_scenarios: Mapping[str, CustomAttackScenario] | None = None,
 ) -> list[SecurityEvent]:
     from archsim.llm_content import ComponentTelemetrySpec, build_fallback_telemetry_plan
 
@@ -292,7 +306,61 @@ def generate_threat_chain(
         step += 1
         return step
 
-    if scenario == "web_exploit_and_bruteforce":
+    custom_def = custom_scenarios.get(scenario) if custom_scenarios else None
+    if custom_def is not None:
+        cur_ts = start_ts
+        default_svc = domain.service_names[0] if domain.service_names else "core-service"
+        for st in custom_def.steps:
+            cur_ts = cur_ts + timedelta(seconds=st.delay_seconds)
+            if st.os_filter != "any" and actor.endpoint is not None and actor.endpoint.os_type != st.os_filter:
+                continue
+            if not topo.has_any_log_source(st.log_source):
+                continue
+
+            pref = tuple(st.preferred_asset_types)
+            comp, _, _, _ = topo.resolve_threat_target(
+                st.log_source,
+                "custom_sensor",
+                "custom_target",
+                "10.30.0.10",
+                preferred_asset_types=pref,
+            )
+            comp_plan = (plan.components.get(comp.id) if comp else None) or ComponentTelemetrySpec()
+            replacements = {
+                "{domain}": domain.corporate_domain,
+                "{user}": actor.username,
+                "{db_name}": comp_plan.db_name,
+                "{bucket}": comp_plan.storage_bucket,
+                "{namespace}": comp_plan.k8s_namespaces[0] if comp_plan.k8s_namespaces else "production",
+                "{service}": default_svc,
+            }
+            details = {k: _expand_custom_value(v, replacements) for k, v in st.details.items()}
+            if st.log_source.value.startswith("edr_") and actor.endpoint is None and "os_type" not in details:
+                details["os_type"] = st.os_filter if st.os_filter != "any" else "linux"
+
+            ev = _make_event(
+                topo,
+                actor,
+                st.log_source,
+                cur_ts,
+                corr_id,
+                _next_step(),
+                st.mitre_tactic,
+                st.mitre_technique,
+                st.event_type,
+                st.action,
+                st.outcome,
+                st.severity,
+                "10.30.0.10",
+                "custom_sensor",
+                "custom_target",
+                details,
+                preferred_asset_types=pref,
+            )
+            ev.labels["is_custom_scenario"] = True
+            events.append(ev)
+
+    elif scenario == "web_exploit_and_bruteforce":
         # Step 1: Automated recon scan (only when HTTP surface exists)
         if topo.has_any_log_source(LogSourceType.HTTP_ACCESS):
             for idx, path in enumerate(("/.env", "/wp-admin/install.php", "/actuator/heapdump"), start=1):

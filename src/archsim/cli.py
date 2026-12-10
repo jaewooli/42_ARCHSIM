@@ -18,6 +18,11 @@ from archsim.models import ActorCategory, ArchitectureSpec, ScaleConfig, ScalePr
 from archsim.parsers import InputFormat, parse_architecture_path, parse_architecture_text
 from archsim.predictor import predict_actors
 from archsim.simulator import simulate_telemetry
+from archsim.simulator.dsl import (
+    CustomAttackScenario,
+    generate_custom_scenario_from_prompt,
+    load_custom_scenarios_path,
+)
 
 app = typer.Typer(
     name="archsim",
@@ -67,6 +72,39 @@ def _parse_overrides(overrides: list[str]) -> dict[ActorCategory, int]:
             raise typer.BadParameter(f"Invalid override '{item}': {exc}") from exc
         result[cat] = val
     return result
+
+
+def _load_custom_scenarios(
+    paths: list[Path],
+    prompt: Optional[str],
+    spec: ArchitectureSpec,
+    *,
+    use_llm: bool,
+    allow_fallback: bool,
+) -> dict[str, CustomAttackScenario]:
+    merged: dict[str, CustomAttackScenario] = {}
+    try:
+        for path in paths:
+            loaded = load_custom_scenarios_path(path)
+            for sc_id, sc in loaded.items():
+                if sc_id in merged:
+                    raise ValueError(f"Duplicate custom scenario id '{sc_id}'.")
+                merged[sc_id] = sc
+        if prompt:
+            compiled = generate_custom_scenario_from_prompt(
+                prompt,
+                spec,
+                use_llm=use_llm,
+                allow_fallback=allow_fallback,
+            )
+            merged[compiled.id] = compiled
+    except LLMError as exc:
+        console.print(f"[bold red]LLM Error:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+    except (ValueError, yaml.YAMLError, FileNotFoundError) as exc:
+        console.print(f"[bold red]Input Error:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+    return merged
 
 
 @app.command("parse")
@@ -120,6 +158,8 @@ def cmd_predict(
     multiplier: float = typer.Option(1.0, "--multiplier", "-m", help="Scale multiplier."),
     threat_ratio: float = typer.Option(0.05, "--threat-ratio", help="Fraction of threat/compromised actors (0.0-0.5)."),
     scenario: list[str] = typer.Option([], "--scenario", help="Specific MITRE attack scenario IDs (repeatable)."),
+    custom_scenario: list[Path] = typer.Option([], "--custom-scenario", help="Path to custom YAML attack scenario DSL file (repeatable)."),
+    scenario_prompt: Optional[str] = typer.Option(None, "--scenario-prompt", help="Natural-language prompt to compile into a custom attack scenario DSL."),
     override: list[str] = typer.Option([], "--override", help="Override category count, e.g. internal_employee=200."),
     use_llm: bool = typer.Option(True, "--llm/--no-llm", help="Use configured LLM for natural language parsing."),
     strict_llm: bool = typer.Option(False, "--strict-llm", help="Fail instead of falling back to rule-based parser if LLM fails or is unconfigured."),
@@ -128,6 +168,13 @@ def cmd_predict(
 ) -> None:
     """Predict security actor cohorts and materialize mock user/endpoint/workload personas."""
     spec = _load_spec(source, text, fmt, use_llm=use_llm, allow_fallback=not strict_llm)
+    custom_map = _load_custom_scenarios(
+        custom_scenario,
+        scenario_prompt,
+        spec,
+        use_llm=use_llm,
+        allow_fallback=not strict_llm,
+    )
     cfg = ScaleConfig(
         preset=scale,
         total_actors=total_actors,
@@ -138,7 +185,13 @@ def cmd_predict(
         seed=seed,
     )
     try:
-        pred = predict_actors(spec, cfg, use_llm=use_llm, allow_fallback=not strict_llm)
+        pred = predict_actors(
+            spec,
+            cfg,
+            use_llm=use_llm,
+            allow_fallback=not strict_llm,
+            custom_scenarios=custom_map or None,
+        )
     except LLMError as exc:
         console.print(f"[bold red]LLM Error:[/bold red] {exc}")
         raise typer.Exit(code=1) from exc
@@ -177,6 +230,8 @@ def cmd_generate(
     multiplier: float = typer.Option(1.0, "--multiplier", "-m", help="Scale multiplier."),
     threat_ratio: float = typer.Option(0.08, "--threat-ratio", help="Fraction of threat/compromised actors."),
     scenario: list[str] = typer.Option([], "--scenario", help="Specific MITRE attack scenario IDs."),
+    custom_scenario: list[Path] = typer.Option([], "--custom-scenario", help="Path to custom YAML attack scenario DSL file (repeatable)."),
+    scenario_prompt: Optional[str] = typer.Option(None, "--scenario-prompt", help="Natural-language prompt to compile into a custom attack scenario DSL."),
     override: list[str] = typer.Option([], "--override", help="Override category count, e.g. internal_employee=50."),
     duration: int = typer.Option(60, "--duration", "-d", help="Simulation time window in minutes."),
     events_per_actor: float = typer.Option(6.0, "--events-per-actor", help="Average baseline events per actor."),
@@ -189,6 +244,13 @@ def cmd_generate(
 ) -> None:
     """Run full pipeline: parse -> predict mock actors -> simulate telemetry -> export logs."""
     spec = _load_spec(source, text, input_fmt, use_llm=use_llm, allow_fallback=not strict_llm)
+    custom_map = _load_custom_scenarios(
+        custom_scenario,
+        scenario_prompt,
+        spec,
+        use_llm=use_llm,
+        allow_fallback=not strict_llm,
+    )
     cfg = ScaleConfig(
         preset=scale,
         total_actors=total_actors,
@@ -201,7 +263,13 @@ def cmd_generate(
         seed=seed,
     )
     try:
-        sim = simulate_telemetry(spec, cfg, use_llm=use_llm, allow_fallback=not strict_llm)
+        sim = simulate_telemetry(
+            spec,
+            cfg,
+            use_llm=use_llm,
+            allow_fallback=not strict_llm,
+            custom_scenarios=custom_map or None,
+        )
     except LLMError as exc:
         console.print(f"[bold red]LLM Error:[/bold red] {exc}")
         raise typer.Exit(code=1) from exc

@@ -61,7 +61,7 @@ flowchart LR
 | :---------------- | :--------------------------------------------------------- | :---------------------------- | :--------- | :-------------------------------------------------------------------------------------------- |
 | **Phase 1** | Core Engine MVP                                            | ~ 2026-12-08                  | ✅ 완료    | 4종 파서, 예측기, 시뮬레이터, 5종 익스포터, CLI/API 기반 구축                                 |
 | **Phase 2** | P0/P1 기존 기능 완성도 극대화 (무오류·무버그·데드코드 0) | 2026-12-08 ~ 2026-12-10 (3일) | ✅ 완료 (`2026-12-09`) | P0 버그·논리 오류·데드코드 제거, 미사용 필드 실사용 연결, OS/시간/토폴로지/OCSF 완결성 확보 |
-| **Phase 3** | 파서 확장 & 공격 시나리오 고도화                           | 2026-12-11 ~ 2026-12-13 (3일) | 🚧 진행 중 | Terraform Plan JSON/모듈, K8s RBAC/Compose, LLM `DomainContext`·`TelemetryPlan`·`EpisodeGenerator`, MITRE 시나리오 & DSL |
+| **Phase 3** | 파서 확장 & 공격 시나리오 고도화                           | 2026-12-11 ~ 2026-12-13 (3일) | ✅ 완료 (`2026-12-10`) | Terraform Plan JSON/모듈, K8s RBAC/Compose, LLM `DomainContext`·`TelemetryPlan`·`EpisodeGenerator`, MITRE 10종 + Blind Probing & YAML/LLM 커스텀 DSL |
 | **Phase 4** | 스트리밍, SIEM 연동 & 웹 UI                                | 2026-12-14 ~ 2026-12-17 (4일) | 📋 예정    | 제너레이터 기반 스트리밍, 실시간 SIEM Sink/네이티브 포맷, 탐지 평가기, 웹 대시보드            |
 | **Phase 5** | QA, CI/CD & `v1.0.0` 릴리즈                              | 2026-12-18 ~ 2026-12-19 (2일) | 📋 예정    | 전체 회귀/성능 벤치마크 테스트, GitHub Actions CI, Docker 패키징 및 문서화                    |
 
@@ -109,7 +109,7 @@ flowchart LR
 | `2.4`  | 12/10 | **OS별 행위 현실화 & `os_version`/`mac_address` 반영 + 오탐 노이즈**                | `2.4-1` (`baseline.py` OS별 프로세스/경로·`os_version`/`mac_address`), `2.4-2` (`threats.py` OS별 공격 체인·동적 PID/PPID 트리), `2.4-3` (OS별 오탐 유발 정상 행위 Benign Anomaly). **검증**: `test_os_realism.py`, `test_benign_anomalies.py` + `pytest -v` (55/55) | **P1**    | ✅ 완료 (`2026-12-09`) |
 | `2.5`  | 12/10 | **OCSF v1.1 스키마 정합성 보강 및 검증**                                                | `activity_id`, `type_uid` (`class_uid * 100 + activity_id`), `type_name`, `status_id`, `device.mac`/`device.os`, `file`/`query`/`email` 객체 보강(`exporters/ocsf.py`). **검증**: `tests/test_ocsf_exporter.py` 18종 전수 검증 + `pytest -v` (56/56) | **P1**    | ✅ 완료 (`2026-12-09`) |
 
-### Phase 3. 파서 확장 & 공격 시나리오 고도화 (`3.1`~`3.4`) — 🚧 진행 중 (`2026-12-11` ~ `2026-12-13`)
+### Phase 3. 파서 확장 & 공격 시나리오 고도화 (`3.1`~`3.4`) — ✅ 완료 (`2026-12-10`)
 
 | WBS ID  | 일정  | 작업 항목                                                      | 주요 내용 및 필수 검증 기준                                                                                                                                                                                              | 우선순위     | 상태    |
 | :------ | :---- | :------------------------------------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :----------- | :------ |
@@ -118,7 +118,7 @@ flowchart LR
 | `3.3-1` | 12/13 | **LLM 기반 `DomainContext` · Per-Component `TelemetryPlan`** | 1회 배치 LLM 호출로 산업군/도메인/부서/서비스명(`DomainContext`) 및 컴포넌트별 SQL/URI/버킷/네임스페이스(`TelemetryPlan`) 생성(`llm_content.py`), Pydantic·권한·SQL·경로 가드레일, 한국어/영문 산업군 오프라인 Fallback, `factory.py`/`baseline.py`/`sessions.py`/`simulator/__init__.py`/`api/app.py`/`cli.py` 연결(`strict_llm` 502/종료1 포함). **검증**: `tests/test_telemetry_plan.py` + `pytest -v` (78/78) + Zero Dead Fields | **P1** | ✅ 완료 (`2026-12-09`) |
 | `3.3-2` | 12/13 | **LLM 기반 `EpisodeGenerator`** | 역할·OS별 다채로운 작업 에피소드 라이브러리(`simulator/episodes.py`), `TelemetryPlan` 1회 배치 통합(`llm_content.py`), OS/권한/pre-login WAF/Syslog 불변식 가드레일, `sessions.py` 연결·경로 파싱 정합성, `threats.py`/`context.py`/`baseline.py` 전사 도메인·실존 자산 정렬 및 순환 참조 0건 해결. **검증**: `tests/test_episodes.py` + `tests/test_soc_realism_invariants.py` + 10종 모듈 임포트·자체 `/grill-me` 게이트 + `pytest -v` (86/86) | **P1** | ✅ 완료 (`2026-12-09`) |
 | `3.4-1` | 12/13 | **MITRE ATT&CK 시나리오 6종 확장 & Blind Probing** | Ransomware, CI/CD Supply Chain, Cloud IMDS/SSRF, DNS Tunneling, Impossible Travel, Container Escape 6종 추가(`catalog.py`, `threats.py`), 카테고리별 다중 시나리오 배분(`models.py`, `predictor/rules.py`, `predictor/factory.py`), OCSF 동사 매핑 보강(`ocsf.py`), 실존 자산 기반 Blind Probing/오탐 시도(`404`/`403`/`AccessDenied`·무예외 처리) 구현. **검증**: `tests/test_scenarios_3_4.py` + `tests/test_soc_realism_invariants.py` + 원시 로그 육안 감사 + `pytest -v` (90/90) | **P1** | ✅ 완료 (`2026-12-10`) |
-| `3.4-2` | 12/13 | **YAML/LLM 기반 커스텀 공격 시나리오 DSL 로더** | 사용자 정의 공격 체인(YAML / LLM 생성)을 Pydantic·MITRE·자산/OS/커맨드 가드레일 검증 후 시뮬레이션에 연동 | **P1/P2** | ⬜ 대기 |
+| `3.4-2` | 12/13 | **YAML/LLM 기반 커스텀 공격 시나리오 DSL 로더** | 사용자 정의 공격 체인 YAML 로더 & NL/LLM DSL 컴파일러(`simulator/dsl.py`, `examples/custom_scenario.yaml`), MITRE/OS/RFC 1035/멀티라인 가드레일, `predictor`/`simulator`/`cli.py` `--custom-scenario`/`--scenario-prompt`·`api/app.py` `/api/v1/scenarios/compile` 연동, 실존 자산 매핑·무예외 Blind Probe 폴백. **검증**: `tests/test_custom_dsl.py` + 자체 `/grill-me` 게이트 + `pytest -v` (95/95) | **P1/P2** | ✅ 완료 (`2026-12-10`) |
 
 ### Phase 4. 대용량 스트리밍, SIEM 연동 & 웹 UI (`4.1`~`4.4`) — 📋 예정 (`2026-12-14` ~ `2026-12-17`)
 

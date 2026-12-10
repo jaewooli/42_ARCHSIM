@@ -18,6 +18,11 @@ from archsim.parsers import InputFormat, parse_architecture_text
 from archsim.parsers.base import enrich_architecture
 from archsim.predictor import predict_actors
 from archsim.simulator import simulate_telemetry
+from archsim.simulator.dsl import (
+    CustomAttackScenario,
+    generate_custom_scenario_from_prompt,
+    load_custom_scenarios_yaml,
+)
 
 app = FastAPI(
     title="archsim — Infrastructure Security Actor & Telemetry Engine",
@@ -43,6 +48,8 @@ class PredictRequest(BaseModel):
     format: InputFormat = "auto"
     architecture: Optional[ArchitectureSpec] = None
     scale: ScaleConfig = Field(default_factory=ScaleConfig)
+    custom_scenarios_yaml: Optional[str] = None
+    custom_scenario_prompt: Optional[str] = None
     include_actors: bool = True
     actor_limit: int = Field(default=500, ge=1, le=10000)
     use_llm: bool = True
@@ -54,11 +61,50 @@ class SimulateRequest(BaseModel):
     format: InputFormat = "auto"
     architecture: Optional[ArchitectureSpec] = None
     scale: ScaleConfig = Field(default_factory=ScaleConfig)
+    custom_scenarios_yaml: Optional[str] = None
+    custom_scenario_prompt: Optional[str] = None
     export_format: ExportFormat = "json"
     strip_labels: bool = False
     max_events_returned: int = Field(default=1000, ge=1, le=20000)
     use_llm: bool = True
     strict_llm: bool = False
+
+
+class ScenarioCompileRequest(BaseModel):
+    yaml_content: Optional[str] = None
+    prompt: Optional[str] = None
+    content: Optional[str] = None
+    format: InputFormat = "auto"
+    architecture: Optional[ArchitectureSpec] = None
+    use_llm: bool = True
+    strict_llm: bool = False
+
+
+def _resolve_custom_scenarios(
+    spec: ArchitectureSpec,
+    yaml_text: Optional[str],
+    prompt: Optional[str],
+    *,
+    use_llm: bool,
+    strict_llm: bool,
+) -> dict[str, CustomAttackScenario]:
+    merged: dict[str, CustomAttackScenario] = {}
+    try:
+        if yaml_text:
+            merged.update(load_custom_scenarios_yaml(yaml_text))
+        if prompt:
+            compiled = generate_custom_scenario_from_prompt(
+                prompt,
+                spec,
+                use_llm=use_llm,
+                allow_fallback=not strict_llm,
+            )
+            merged[compiled.id] = compiled
+    except LLMError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except (ValueError, yaml.YAMLError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return merged
 
 
 def _resolve_spec(req: PredictRequest | SimulateRequest) -> ArchitectureSpec:
@@ -140,15 +186,57 @@ def api_parse(req: ParseRequest) -> ArchitectureSpec:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
+@app.post("/api/v1/scenarios/compile")
+def api_compile_scenarios(req: ScenarioCompileRequest) -> dict[str, Any]:
+    if not req.yaml_content and not req.prompt:
+        raise HTTPException(status_code=400, detail="Provide either 'yaml_content' or 'prompt'.")
+    if req.architecture is not None:
+        spec = enrich_architecture(req.architecture.model_copy(deep=True))
+    elif req.content:
+        try:
+            spec = parse_architecture_text(
+                req.content,
+                fmt=req.format,
+                use_llm=req.use_llm,
+                allow_fallback=not req.strict_llm,
+            )
+        except LLMError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        except (ValueError, yaml.YAMLError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+    else:
+        spec = ArchitectureSpec(name="CustomDSLTarget", components=[])
+
+    compiled = _resolve_custom_scenarios(
+        spec,
+        req.yaml_content,
+        req.prompt,
+        use_llm=req.use_llm,
+        strict_llm=req.strict_llm,
+    )
+    return {
+        "count": len(compiled),
+        "scenarios": [sc.model_dump(mode="json") for sc in compiled.values()],
+    }
+
+
 @app.post("/api/v1/predict")
 def api_predict(req: PredictRequest) -> dict[str, Any]:
     spec = _resolve_spec(req)
+    custom_map = _resolve_custom_scenarios(
+        spec,
+        req.custom_scenarios_yaml,
+        req.custom_scenario_prompt,
+        use_llm=req.use_llm,
+        strict_llm=req.strict_llm,
+    )
     try:
         result = predict_actors(
             spec,
             req.scale,
             use_llm=req.use_llm,
             allow_fallback=not req.strict_llm,
+            custom_scenarios=custom_map or None,
         )
     except LLMError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
@@ -166,12 +254,20 @@ def api_predict(req: PredictRequest) -> dict[str, Any]:
 @app.post("/api/v1/simulate")
 def api_simulate(req: SimulateRequest) -> dict[str, Any]:
     spec = _resolve_spec(req)
+    custom_map = _resolve_custom_scenarios(
+        spec,
+        req.custom_scenarios_yaml,
+        req.custom_scenario_prompt,
+        use_llm=req.use_llm,
+        strict_llm=req.strict_llm,
+    )
     try:
         sim = simulate_telemetry(
             spec,
             req.scale,
             use_llm=req.use_llm,
             allow_fallback=not req.strict_llm,
+            custom_scenarios=custom_map or None,
         )
     except LLMError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc

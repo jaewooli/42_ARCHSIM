@@ -95,7 +95,7 @@ def _resolve_activity(class_uid: int, event: SecurityEvent) -> tuple[int, str]:
             return 1, "Create"
         if verb.startswith(("select", "get", "list", "watch", "describe", "check")):
             return 2, "Read"
-        if verb.startswith(("update", "patch", "analyze")):
+        if verb.startswith(("update", "patch", "analyze", "disable", "enable")):
             return 3, "Update"
         if verb.startswith(("delete", "drop", "remove")):
             return 4, "Delete"

@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import random
-from typing import Literal
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Literal
+
+if TYPE_CHECKING:
+    from archsim.simulator.dsl import CustomAttackScenario
 
 from archsim.catalog import ATTACK_SCENARIOS
 from archsim.llm_content import DomainContext
@@ -107,6 +111,7 @@ def materialize_actors(
     cohorts: list[ActorCohortPrediction],
     seed: int = 42,
     domain_context: DomainContext | None = None,
+    custom_scenarios: Mapping[str, CustomAttackScenario] | None = None,
 ) -> list[MockActor]:
     rng = random.Random(seed)
     edr_vendor = _detect_edr_vendor(spec)
@@ -131,11 +136,12 @@ def materialize_actors(
 
         for i in range(1, cohort.count + 1):
             scenario_id = cohort_scenarios[(i - 1) % len(cohort_scenarios)] if cohort_scenarios else None
-            actor_mitre = (
-                list(ATTACK_SCENARIOS[scenario_id].mitre_techniques)
-                if scenario_id and scenario_id in ATTACK_SCENARIOS
-                else list(cohort.mitre_techniques)
-            )
+            if scenario_id and scenario_id in ATTACK_SCENARIOS:
+                actor_mitre = list(ATTACK_SCENARIOS[scenario_id].mitre_techniques)
+            elif scenario_id and custom_scenarios and scenario_id in custom_scenarios:
+                actor_mitre = list(custom_scenarios[scenario_id].to_attack_scenario_spec().mitre_techniques)
+            else:
+                actor_mitre = list(cohort.mitre_techniques)
             actor_id = f"{cat.value}_{i:04d}"
             first = rng.choice(FIRST_NAMES)
             last = rng.choice(LAST_NAMES)
