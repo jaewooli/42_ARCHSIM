@@ -78,17 +78,26 @@ def _resolve_activity(class_uid: int, event: SecurityEvent) -> tuple[int, str]:
             return 2, "Logoff"
         return 1, "Logon"
     if class_uid == 3001:  # Account Change
-        if "attachpolicy" in action_lower or "attachuserpolicy" in action_lower:
+        parts = action_lower.split(":", 1)
+        verb = parts[0] if parts[0] in ("create", "delete", "put", "add", "remove") else parts[-1]
+        if "attachpolicy" in verb or "attachuserpolicy" in verb:
             return 3, "Attach Policy"
+        if verb.startswith(("create", "put", "add", "enable")):
+            return 1, "Create"
+        if verb.startswith(("delete", "detach", "remove", "disable")):
+            return 4, "Delete"
         return 99, "Other"
     if class_uid == 6003:  # API Activity
-        if action_lower.startswith(("create", "insert", "put")):
+        parts = action_lower.split(":", 1)
+        k8s_verbs = {"create", "insert", "put", "select", "get", "list", "watch", "describe", "update", "patch", "analyze", "delete"}
+        verb = parts[0] if parts[0] in k8s_verbs else parts[-1]
+        if verb.startswith(("create", "insert", "put", "start", "push")) or "modify" in verb:
             return 1, "Create"
-        if action_lower.startswith(("select", "get", "list", "watch", "describe")):
+        if verb.startswith(("select", "get", "list", "watch", "describe", "check")):
             return 2, "Read"
-        if action_lower.startswith(("update", "patch", "analyze")):
+        if verb.startswith(("update", "patch", "analyze")):
             return 3, "Update"
-        if action_lower.startswith("delete"):
+        if verb.startswith(("delete", "drop", "remove")):
             return 4, "Delete"
         return 99, "Other"
     return 99, "Other"

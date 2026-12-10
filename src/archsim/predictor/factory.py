@@ -123,9 +123,19 @@ def materialize_actors(
     for cohort in cohorts:
         cat = cohort.category
         targets = cohort.triggering_components or [c.id for c in spec.components[:3]] or ["core_infra"]
-        scenario_id = _scenario_for_category(cat) if cohort.is_threat else None
+        cohort_scenarios = list(cohort.assigned_scenarios)
+        if not cohort_scenarios and cohort.is_threat:
+            default_sc = _scenario_for_category(cat)
+            if default_sc:
+                cohort_scenarios = [default_sc]
 
         for i in range(1, cohort.count + 1):
+            scenario_id = cohort_scenarios[(i - 1) % len(cohort_scenarios)] if cohort_scenarios else None
+            actor_mitre = (
+                list(ATTACK_SCENARIOS[scenario_id].mitre_techniques)
+                if scenario_id and scenario_id in ATTACK_SCENARIOS
+                else list(cohort.mitre_techniques)
+            )
             actor_id = f"{cat.value}_{i:04d}"
             first = rng.choice(FIRST_NAMES)
             last = rng.choice(LAST_NAMES)
@@ -408,18 +418,27 @@ def materialize_actors(
                         log_sources=list(cohort.expected_log_sources),
                         is_threat=True,
                         assigned_scenario=scenario_id,
-                        mitre_techniques=list(cohort.mitre_techniques),
+                        mitre_techniques=actor_mitre,
                     )
                 )
 
             elif cat == ActorCategory.COMPROMISED_ENDPOINT:
                 dept = rng.choice(corp_departments)
+                ep_os_choices: tuple[tuple[Literal["windows", "macos", "linux"], str], ...] = (
+                    (("windows", "Windows 11 23H2"),)
+                    if i == 1
+                    else (
+                        ("windows", "Windows 11 23H2"),
+                        ("macos", "macOS 14.6"),
+                        ("linux", "Ubuntu 24.04 LTS"),
+                    )
+                )
                 ep = _make_endpoint(
                     rng,
                     dept[:3].upper(),
                     100 + i,
                     edr_vendor,
-                    (("windows", "Windows 11 23H2"),),
+                    ep_os_choices,
                     ip_prefix=ZONE_SUBNET_PREFIX[NetworkZone.CORPORATE],
                 )
                 actors.append(
@@ -434,7 +453,7 @@ def materialize_actors(
                         role="Compromised Employee Workstation",
                         source_ip=ep.local_ip,
                         geo_country="KR",
-                        user_agent=USER_AGENTS_HUMAN[0],
+                        user_agent=USER_AGENTS_HUMAN[0] if ep.os_type == "windows" else USER_AGENTS_HUMAN[1],
                         endpoint=ep,
                         behavior=BehaviorProfile(
                             active_hours_utc=(0, 23),
@@ -446,7 +465,7 @@ def materialize_actors(
                         log_sources=list(cohort.expected_log_sources),
                         is_threat=True,
                         assigned_scenario=scenario_id,
-                        mitre_techniques=list(cohort.mitre_techniques),
+                        mitre_techniques=actor_mitre,
                     )
                 )
 
@@ -484,7 +503,7 @@ def materialize_actors(
                         log_sources=list(cohort.expected_log_sources),
                         is_threat=True,
                         assigned_scenario=scenario_id,
-                        mitre_techniques=list(cohort.mitre_techniques),
+                        mitre_techniques=actor_mitre,
                     )
                 )
 
@@ -513,7 +532,7 @@ def materialize_actors(
                         log_sources=list(cohort.expected_log_sources),
                         is_threat=True,
                         assigned_scenario=scenario_id,
-                        mitre_techniques=list(cohort.mitre_techniques),
+                        mitre_techniques=actor_mitre,
                     )
                 )
 

@@ -170,6 +170,7 @@ class ActorCohortPrediction(BaseModel):
     triggering_components: list[str] = Field(default_factory=list)
     expected_log_sources: list[LogSourceType] = Field(default_factory=list)
     is_threat: bool = False
+    assigned_scenarios: list[str] = Field(default_factory=list)
     mitre_techniques: list[str] = Field(default_factory=list)
 
 

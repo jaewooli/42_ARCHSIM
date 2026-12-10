@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
+import re
 
 from archsim.models import (
     ActorCategory,
@@ -23,6 +24,7 @@ from archsim.simulator.episodes import BASELINE_CATEGORIES, build_fallback_episo
 from archsim.simulator.sessions import _extract_process_name
 
 EXAMPLES = Path(__file__).resolve().parent.parent / "examples"
+_RFC1035_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 
 
 def _hospital_spec() -> ArchitectureSpec:
@@ -142,6 +144,25 @@ def test_cross_architecture_soc_realism_and_zero_phantom_assets():
             if ev.labels.get("is_malicious"):
                 assert ev.dst_component in comp_ids, f"{label}: phantom threat dst_component={ev.dst_component} ({ev.vendor})"
                 chains_by_id[ev.correlation_id].append(ev)
+
+            # 8. Universal RFC 1035 DNS label & length check across DNS_QUERY & EDR_DNS
+            if ev.log_source in (LogSourceType.DNS_QUERY, LogSourceType.EDR_DNS):
+                qname = str(d.get("query_name", ""))
+                assert 1 <= len(qname) <= 253, f"{label}: invalid DNS FQDN length {qname}"
+                assert all(_RFC1035_LABEL_RE.fullmatch(lbl) for lbl in qname.split(".")), f"{label}: non-RFC1035 query {qname}"
+
+            # 9. Universal OS-to-path/binary consistency across ALL EDR events (baseline + malicious)
+            if ev.log_source.value.startswith("edr_") and d.get("os_type"):
+                ev_os = d["os_type"]
+                if ev_os in ("macos", "linux"):
+                    assert not proc.lower().endswith(".exe"), f"{label}: .exe on {ev_os}: {proc}"
+                    assert "c:\\" not in cmd.lower(), f"{label}: C:\\ cmd on {ev_os}: {cmd}"
+                    fpath = str(d.get("file_path", ""))
+                    assert "c:\\" not in fpath.lower() and "\\" not in fpath, f"{label}: backslash path on {ev_os}: {fpath}"
+
+            # 10. Impossible Travel alerts must show genuinely distinct countries
+            if ev.event_type == "impossible_travel_login":
+                assert d.get("geo_country") != d.get("previous_geo_country"), f"{label}: same-country impossible travel {d}"
 
         # 8. Every attack chain starts at kill_chain_step=1 and stays strictly contiguous
         for corr_id, cevs in chains_by_id.items():

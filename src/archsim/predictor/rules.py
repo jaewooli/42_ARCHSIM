@@ -263,20 +263,30 @@ def predict_cohorts(spec: ArchitectureSpec, scale: ScaleConfig) -> list[ActorCoh
         fallback_rule = BASELINE_RULES[2]  # internal_employee
         matched_baseline[fallback_rule.category] = (fallback_rule, [c.id for c in spec.components] or ["default"])
 
-    # 2. Match threat cohorts
+    # 2. Match threat cohorts (preserving multiple scenarios per category)
     active_scenarios = select_attack_scenarios(spec, scale) if scale.threat_ratio > 0 else []
-    threat_by_category: dict[ActorCategory, AttackScenarioSpec] = {}
+    threat_by_category: dict[ActorCategory, list[AttackScenarioSpec]] = {}
     for sc in active_scenarios:
-        threat_by_category[sc.actor_category] = sc
+        bucket = threat_by_category.setdefault(sc.actor_category, [])
+        if sc not in bucket:
+            bucket.append(sc)
 
     # Also allow explicit threat category overrides even when threat_ratio == 0
     for cat, override_count in scale.category_overrides.items():
         if override_count > 0 and ACTOR_DISPLAY_NAMES[cat][1].value == "threat":
             if cat not in threat_by_category:
-                for sc in ATTACK_SCENARIOS.values():
-                    if sc.actor_category == cat:
-                        threat_by_category[cat] = sc
-                        break
+                explicit_matches = [
+                    ATTACK_SCENARIOS[sc_id]
+                    for sc_id in scale.attack_scenarios
+                    if sc_id in ATTACK_SCENARIOS and ATTACK_SCENARIOS[sc_id].actor_category == cat
+                ]
+                if explicit_matches:
+                    threat_by_category[cat] = explicit_matches
+                else:
+                    for sc in ATTACK_SCENARIOS.values():
+                        if sc.actor_category == cat:
+                            threat_by_category[cat] = [sc]
+                            break
 
     # 3. Determine total scale with exact total_actors conservation
     base_total = scale.total_actors if scale.total_actors is not None else SCALE_PRESET_TOTALS[scale.preset]
@@ -350,15 +360,33 @@ def predict_cohorts(spec: ArchitectureSpec, scale: ScaleConfig) -> list[ActorCoh
             )
         )
 
-    for cat, scenario in threat_by_category.items():
+    for cat, scenarios in threat_by_category.items():
         count = threat_counts.get(cat, 0)
         if count <= 0:
             continue
         display_name, nature = ACTOR_DISPLAY_NAMES[cat]
-        triggers = [c.id for c in spec.components if c.type in scenario.required_any_assets]
-        expected_sources = [s for s in scenario.required_log_sources if s in present_log_sources]
+        req_assets = {a for sc in scenarios for a in sc.required_any_assets}
+        triggers = [c.id for c in spec.components if c.type in req_assets]
+
+        all_req_sources: list[LogSourceType] = []
+        for sc in scenarios:
+            for s in sc.required_log_sources:
+                if s not in all_req_sources:
+                    all_req_sources.append(s)
+        expected_sources = [s for s in all_req_sources if s in present_log_sources]
         if not expected_sources:
-            expected_sources = list(scenario.required_log_sources)
+            expected_sources = list(all_req_sources)
+
+        mitre_list: list[str] = []
+        for sc in scenarios:
+            for tech in sc.mitre_techniques:
+                if tech not in mitre_list:
+                    mitre_list.append(tech)
+
+        scenario_names = ", ".join(sc.name for sc in scenarios[:3])
+        if len(scenarios) > 3:
+            scenario_names += f" (+{len(scenarios) - 3} more)"
+
         cohorts.append(
             ActorCohortPrediction(
                 category=cat,
@@ -366,11 +394,12 @@ def predict_cohorts(spec: ArchitectureSpec, scale: ScaleConfig) -> list[ActorCoh
                 display_name=display_name,
                 count=count,
                 ratio=round(count / grand_total, 4),
-                rationale=f"Attack scenario '{scenario.name}' applies to assets ({', '.join(triggers[:5]) or 'architecture'}).",
+                rationale=f"Attack scenarios [{scenario_names}] apply to assets ({', '.join(triggers[:5]) or 'architecture'}).",
                 triggering_components=triggers,
                 expected_log_sources=expected_sources,
                 is_threat=True,
-                mitre_techniques=list(scenario.mitre_techniques),
+                assigned_scenarios=[sc.id for sc in scenarios],
+                mitre_techniques=mitre_list,
             )
         )
 
