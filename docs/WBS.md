@@ -62,7 +62,7 @@ flowchart LR
 | **Phase 1** | Core Engine MVP                                            | ~ 2026-12-08                  | ✅ 완료    | 4종 파서, 예측기, 시뮬레이터, 5종 익스포터, CLI/API 기반 구축                                 |
 | **Phase 2** | P0/P1 기존 기능 완성도 극대화 (무오류·무버그·데드코드 0) | 2026-12-08 ~ 2026-12-10 (3일) | ✅ 완료 (`2026-12-09`) | P0 버그·논리 오류·데드코드 제거, 미사용 필드 실사용 연결, OS/시간/토폴로지/OCSF 완결성 확보 |
 | **Phase 3** | 파서 확장 & 공격 시나리오 고도화                           | 2026-12-11 ~ 2026-12-13 (3일) | ✅ 완료 (`2026-12-10`) | Terraform Plan JSON/모듈, K8s RBAC/Compose, LLM `DomainContext`·`TelemetryPlan`·`EpisodeGenerator`, MITRE 10종 + Blind Probing & YAML/LLM 커스텀 DSL |
-| **Phase 4** | 스트리밍, SIEM 연동 & 웹 UI                                | 2026-12-14 ~ 2026-12-17 (4일) | 📋 예정    | 제너레이터 기반 스트리밍, 실시간 SIEM Sink/네이티브 포맷, 탐지 평가기, 웹 대시보드            |
+| **Phase 4** | 스트리밍, SIEM 연동 & 웹 UI                                | 2026-12-14 ~ 2026-12-17 (4일) | 🚧 진행 중 | 제너레이터 기반 스트리밍, 실시간 SIEM Sink/네이티브 포맷, 탐지 평가기, 웹 대시보드            |
 | **Phase 5** | QA, CI/CD & `v1.0.0` 릴리즈                              | 2026-12-18 ~ 2026-12-19 (2일) | 📋 예정    | 전체 회귀/성능 벤치마크 테스트, GitHub Actions CI, Docker 패키징 및 문서화                    |
 
 ---
@@ -120,11 +120,11 @@ flowchart LR
 | `3.4-1` | 12/13 | **MITRE ATT&CK 시나리오 6종 확장 & Blind Probing** | Ransomware, CI/CD Supply Chain, Cloud IMDS/SSRF, DNS Tunneling, Impossible Travel, Container Escape 6종 추가(`catalog.py`, `threats.py`), 카테고리별 다중 시나리오 배분(`models.py`, `predictor/rules.py`, `predictor/factory.py`), OCSF 동사 매핑 보강(`ocsf.py`), 실존 자산 기반 Blind Probing/오탐 시도(`404`/`403`/`AccessDenied`·무예외 처리) 구현. **검증**: `tests/test_scenarios_3_4.py` + `tests/test_soc_realism_invariants.py` + 원시 로그 육안 감사 + `pytest -v` (90/90) | **P1** | ✅ 완료 (`2026-12-10`) |
 | `3.4-2` | 12/13 | **YAML/LLM 기반 커스텀 공격 시나리오 DSL 로더** | 사용자 정의 공격 체인 YAML 로더 & NL/LLM DSL 컴파일러(`simulator/dsl.py`, `examples/custom_scenario.yaml`), 공통 가드레일 모듈(`guardrails.py`), MITRE/OS(`any` 우회 차단)/RFC 1035/멀티라인 가드레일, `predictor`/`simulator`/`cli.py` `--custom-scenario`/`--scenario-prompt`·`api/app.py` `/api/v1/scenarios/compile` 연동, 실존 자산 매핑·무예외 Blind Probe 폴백. **검증**: `tests/test_custom_dsl.py` + 자체 `/grill-me` 감사 8건 반영 + `pytest -v` (98/98) | **P1/P2** | ✅ 완료 (`2026-12-10`) |
 
-### Phase 4. 대용량 스트리밍, SIEM 연동 & 웹 UI (`4.1`~`4.4`) — 📋 예정 (`2026-12-14` ~ `2026-12-17`)
+### Phase 4. 대용량 스트리밍, SIEM 연동 & 웹 UI (`4.1`~`4.4`) — 🚧 진행 중 (`2026-12-14` ~ `2026-12-17`)
 
 | WBS ID  | 일정  | 작업 항목                                                  | 주요 내용 및 필수 검증 기준                                                                                                                                    | 우선순위     | 상태    |
 | :------ | :---- | :--------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------- | :----------- | :------ |
-| `4.1` | 12/14 | **메모리 효율적 제너레이터/스트리밍 파이프라인**     | 5,000+ 액터 / 100만+ 이벤트 규모에서도 OOM 없이 NDJSON/OCSF/Syslog를 스트리밍 출력하는 아키텍처 전환. **검증**: 메모리 상한·스트리밍 출력 일관성 테스트 | **P1** | ⬜ 대기 |
+| `4.1` | 12/14 | **메모리 효율적 제너레이터/스트리밍 파이프라인**     | `stream_telemetry`/`TelemetryStream`/`StreamingSummaryTracker` & 64-way 다중 패스 외부 병합 정렬(`simulator/__init__.py`), 5종 포맷 O(1) 스트리밍 익스포터(`iter_export_lines`, `write_events_stream`), CLI `--chunk-size`/`--unsorted` 및 FastAPI `POST /api/v1/simulate/stream` 구현. **검증**: `tests/test_streaming.py`(1만+ 이벤트 `tracemalloc` 상한·다중 패스 일치·조기 종료 정리) + `pytest -v` (103/103) | **P1** | ✅ 완료 (`2026-12-10`) |
 | `4.2` | 12/15 | **실시간 리플레이 & SIEM Sink 전송 + 네이티브 포맷** | Syslog UDP/TCP, Splunk HEC, OpenSearch/Elasticsearch Sink 연동 및 CloudTrail/Okta/CrowdStrike 네이티브 포맷 지원. **검증**: Mock Sink 전송 테스트        | **P2** | ⬜ 대기 |
 | `4.3` | 12/16 | **탐지 룰 벤치마크 평가기**                          | Ground-Truth 라벨 기반 Precision/Recall/F1, MTTD, Kill-Chain Coverage 리포트 생성 및 Sigma 룰 연동. **검증**: 평가 지표 계산 정확성 테스트               | **P2** | ⬜ 대기 |
 | `4.4` | 12/17 | **인터랙티브 웹 대시보드**                           | 아키텍처 토폴로지 그래프, 액터 분포/스케일 조절, 이벤트 타임라인 & MITRE ATT&CK 히트맵 UI. **검증**: API 연동 및 프론트엔드 빌드/동작 확인               | **P2** | ⬜ 대기 |

@@ -12,12 +12,12 @@ from rich.console import Console
 from rich.table import Table
 
 from archsim.catalog import ATTACK_SCENARIOS, SCALE_PRESET_TOTALS
-from archsim.exporters import ExportFormat, export_events, export_extension
+from archsim.exporters import ExportFormat, export_extension, write_events_stream
 from archsim.llm import LLMError
 from archsim.models import ActorCategory, ArchitectureSpec, ScaleConfig, ScalePreset
 from archsim.parsers import InputFormat, parse_architecture_path, parse_architecture_text
 from archsim.predictor import predict_actors
-from archsim.simulator import simulate_telemetry
+from archsim.simulator import stream_telemetry
 from archsim.simulator.dsl import (
     CustomAttackScenario,
     generate_custom_scenario_from_prompt,
@@ -240,12 +240,14 @@ def cmd_generate(
     events_per_actor: float = typer.Option(6.0, "--events-per-actor", help="Average baseline events per actor."),
     export_fmt: ExportFormat = typer.Option("ndjson", "--format", "-f", help="json|ndjson|ocsf|syslog|cef"),
     strip_labels: bool = typer.Option(False, "--strip-labels", help="Omit ground-truth malicious/MITRE labels from exported logs."),
+    chunk_size: int = typer.Option(10000, "--chunk-size", min=100, help="Max events buffered in RAM before external merge spill."),
+    unsorted: bool = typer.Option(False, "--unsorted", help="Stream events directly in O(1) RAM without chronological sorting."),
     use_llm: bool = typer.Option(True, "--llm/--no-llm", help="Use configured LLM for natural language parsing."),
     strict_llm: bool = typer.Option(False, "--strict-llm", help="Fail instead of falling back to rule-based parser if LLM fails or is unconfigured."),
     seed: int = typer.Option(42, "--seed", help="Random seed."),
     out_dir: Path = typer.Option(Path("./archsim_output"), "--out", "-o", help="Output directory for generated dataset."),
 ) -> None:
-    """Run full pipeline: parse -> predict mock actors -> simulate telemetry -> export logs."""
+    """Run full pipeline: parse -> predict mock actors -> stream telemetry -> export logs."""
     spec = _load_spec(source, text, input_fmt, use_llm=use_llm, allow_fallback=not strict_llm)
     custom_map = _load_custom_scenarios(
         custom_scenario,
@@ -266,12 +268,14 @@ def cmd_generate(
         seed=seed,
     )
     try:
-        sim = simulate_telemetry(
+        stream = stream_telemetry(
             spec,
             cfg,
             use_llm=use_llm,
             allow_fallback=not strict_llm,
             custom_scenarios=custom_map or None,
+            sort_events=not unsorted,
+            chunk_size=chunk_size,
         )
     except LLMError as exc:
         console.print(f"[bold red]LLM Error:[/bold red] {exc}")
@@ -282,23 +286,23 @@ def cmd_generate(
 
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "architecture.json").write_text(spec.model_dump_json(indent=2), encoding="utf-8")
-    (out_dir / "actors.json").write_text(sim.prediction.model_dump_json(indent=2), encoding="utf-8")
-    (out_dir / "summary.json").write_text(sim.summary.model_dump_json(indent=2), encoding="utf-8")
+    (out_dir / "actors.json").write_text(stream.prediction.model_dump_json(indent=2), encoding="utf-8")
 
     events_file = out_dir / f"events{export_extension(export_fmt)}"
-    rendered = export_events(sim.events, fmt=export_fmt, strip_labels=strip_labels)
-    events_file.write_text(rendered, encoding="utf-8")
+    write_events_stream(stream, events_file, fmt=export_fmt, strip_labels=strip_labels)
+    summary = stream.summary or stream.current_summary()
+    (out_dir / "summary.json").write_text(summary.model_dump_json(indent=2), encoding="utf-8")
 
     console.print(f"[bold green]Simulation complete![/bold green] Output written to [cyan]{out_dir.resolve()}[/cyan]")
     console.print(
-        f"Actors: [bold]{sim.summary.total_actors}[/bold] (Threat: [red]{sim.summary.threat_actors}[/red]) | "
-        f"Events: [bold]{sim.summary.total_events}[/bold] "
-        f"(Benign: {sim.summary.benign_events}, Malicious: [red]{sim.summary.malicious_events}[/red])"
+        f"Actors: [bold]{summary.total_actors}[/bold] (Threat: [red]{summary.threat_actors}[/red]) | "
+        f"Events: [bold]{summary.total_events}[/bold] "
+        f"(Benign: {summary.benign_events}, Malicious: [red]{summary.malicious_events}[/red])"
     )
-    if sim.summary.mitre_technique_counts:
+    if summary.mitre_technique_counts:
         console.print(
             "[bold]MITRE ATT&CK Coverage:[/bold] "
-            + ", ".join(f"{k}({v})" for k, v in sim.summary.mitre_technique_counts.items())
+            + ", ".join(f"{k}({v})" for k, v in summary.mitre_technique_counts.items())
         )
     console.print(f"Telemetry file: [yellow]{events_file}[/yellow] ({export_fmt})")
 

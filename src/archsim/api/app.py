@@ -6,18 +6,19 @@ from typing import Any, Optional
 
 import yaml
 from fastapi import FastAPI, HTTPException
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from archsim import __version__
 from archsim.catalog import ACTOR_DISPLAY_NAMES, ASSET_CATALOG, ATTACK_SCENARIOS, SCALE_PRESET_TOTALS
-from archsim.exporters import ExportFormat, export_events
+from archsim.exporters import ExportFormat, export_events, iter_export_lines
 from archsim.exporters.ocsf import to_ocsf_record
 from archsim.llm import LLMConfig, LLMError
 from archsim.models import ArchitectureSpec, ScaleConfig
 from archsim.parsers import InputFormat, parse_architecture_text
 from archsim.parsers.base import enrich_architecture
 from archsim.predictor import predict_actors
-from archsim.simulator import simulate_telemetry
+from archsim.simulator import simulate_telemetry, stream_telemetry
 from archsim.simulator.dsl import (
     CustomAttackScenario,
     generate_custom_scenario_from_prompt,
@@ -68,6 +69,11 @@ class SimulateRequest(BaseModel):
     max_events_returned: int = Field(default=1000, ge=1, le=20000)
     use_llm: bool = True
     strict_llm: bool = False
+
+
+class StreamSimulateRequest(SimulateRequest):
+    sort_events: bool = True
+    chunk_size: int = Field(default=10000, ge=100, le=200000)
 
 
 class ScenarioCompileRequest(BaseModel):
@@ -297,3 +303,41 @@ def api_simulate(req: SimulateRequest) -> dict[str, Any]:
         response["raw_output"] = export_events(events_slice, fmt=req.export_format, strip_labels=req.strip_labels)
 
     return response
+
+
+@app.post("/api/v1/simulate/stream")
+def api_simulate_stream(req: StreamSimulateRequest) -> StreamingResponse:
+    spec = _resolve_spec(req)
+    custom_map = _resolve_custom_scenarios(
+        spec,
+        req.custom_scenarios_yaml,
+        req.custom_scenario_prompt,
+        use_llm=req.use_llm,
+        strict_llm=req.strict_llm,
+    )
+    try:
+        stream = stream_telemetry(
+            spec,
+            req.scale,
+            use_llm=req.use_llm,
+            allow_fallback=not req.strict_llm,
+            custom_scenarios=custom_map or None,
+            sort_events=req.sort_events,
+            chunk_size=req.chunk_size,
+        )
+    except LLMError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    media_types: dict[ExportFormat, str] = {
+        "json": "application/json",
+        "ndjson": "application/x-ndjson",
+        "ocsf": "application/x-ndjson",
+        "syslog": "text/plain; charset=utf-8",
+        "cef": "text/plain; charset=utf-8",
+    }
+    return StreamingResponse(
+        iter_export_lines(stream, fmt=req.export_format, strip_labels=req.strip_labels),
+        media_type=media_types[req.export_format],
+    )
